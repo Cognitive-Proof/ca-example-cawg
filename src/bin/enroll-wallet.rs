@@ -1,0 +1,186 @@
+//! `enroll-wallet`: a command-line wallet for trying the CA. It does the
+//! applicant's side of CAWG Certificate Enrollment 1.0 over DIDComm v2.
+//!
+//! ```text
+//! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+//! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …]
+//! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
+//! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+//! enroll-wallet did-doc --key <pem> --origin <https://service>   (prints a did.json listing the key)
+//! ```
+//!
+//! Get an invitation from the CA's website: the one an enrollment shows
+//! (proofing method `enrollment`), or "Enroll from your wallet" (email
+//! code, did:web agents, renewal, revocation).
+
+use std::{collections::HashMap, io::Write as _, path::PathBuf};
+
+use anyhow::{anyhow, bail, Result};
+use async_trait::async_trait;
+use ca_example_cawg::{
+    didcomm::{keys, web},
+    protocol::{Method, Profile},
+    wallet::{self, EnrollRequest, Prompt},
+};
+use serde_json::json;
+
+struct Terminal;
+
+#[async_trait]
+impl Prompt for Terminal {
+    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String> {
+        if let Some(why) = retry {
+            println!("  ✗ {why}");
+        }
+        print!("Enter the code NotSSL sent to {sent_to}: ");
+        std::io::stdout().flush()?;
+        let line = tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map(|_| line)
+        })
+        .await??;
+        Ok(line.trim().to_string())
+    }
+
+    fn fingerprint(&mut self, fingerprint: &str) {
+        println!();
+        println!("  Key fingerprint:  {fingerprint}");
+        println!(
+            "  Check that the enrollment page shows the same fingerprint, then confirm it there."
+        );
+        println!();
+    }
+
+    fn note(&mut self, text: &str) {
+        println!("  · {text}");
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Some(command) = args.first().cloned() else {
+        usage();
+    };
+    let flags = parse_flags(&args[1..])?;
+    let get = |k: &str| flags.get(k).cloned();
+    let need = |k: &str| {
+        flags
+            .get(k)
+            .cloned()
+            .ok_or_else(|| anyhow!("--{k} is required"))
+    };
+    let out = PathBuf::from(get("out").unwrap_or_else(|| "wallet".into()));
+
+    match command.as_str() {
+        "enroll" | "renew" => {
+            let invitation = need("invitation")?;
+            let key_path = get("key")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| out.join("key.pem"));
+            let key = wallet::load_or_create_key(&key_path)?;
+            let (profile, identifier, proofing) = match (get("email"), get("agent")) {
+                (Some(email), None) => (
+                    Profile::Participant,
+                    format!("mailto:{}", email.to_lowercase()),
+                    vec![Method::Enrollment, Method::EmailCode],
+                ),
+                (None, Some(did)) => (Profile::Agent, did, vec![Method::DidWeb]),
+                _ => bail!("give --email (a person) or --agent (a service's did:web)"),
+            };
+            let old = if command == "renew" {
+                Some((
+                    need("serial")?,
+                    wallet::load_or_create_key(&PathBuf::from(need("old-key")?))?,
+                ))
+            } else {
+                None
+            };
+            println!(
+                "Key {} ({})",
+                keys::did_key(&key.verifying_key().to_bytes()),
+                key_path.display()
+            );
+            let request = EnrollRequest {
+                invitation_url: &invitation,
+                profile,
+                identifier: &identifier,
+                key: &key,
+                proofing,
+                renews: old.as_ref().map(|(s, k)| (s.as_str(), k)),
+                accepted_roots: get("root").map(|r| vec![r]),
+            };
+            let cert = wallet::enroll(request, &mut Terminal).await?;
+            std::fs::create_dir_all(&out)?;
+            let path = out.join(format!("{}.chain.pem", cert.serial));
+            std::fs::write(&path, &cert.chain_pem)?;
+            println!();
+            println!(
+                "✓ Certificate {} issued after {} proofing, valid until {}",
+                cert.serial, cert.method, cert.not_after
+            );
+            println!("  chain: {}", path.display());
+            println!(
+                "  root:  {}{}",
+                cert.root_fingerprint,
+                if get("root").is_none() {
+                    " (not pinned: pass --root to require it)"
+                } else {
+                    ""
+                }
+            );
+        }
+        "revoke" => {
+            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?))?;
+            let serial = need("serial")?;
+            wallet::revoke(
+                &need("invitation")?,
+                &key,
+                &serial,
+                &get("reason").unwrap_or_else(|| "keyCompromise".into()),
+            )
+            .await?;
+            println!("✓ Certificate {serial} revoked");
+        }
+        "did-doc" => {
+            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?))?;
+            let origin = need("origin")?;
+            let did = web::did_from_origin(&origin);
+            let multibase = keys::multibase(&keys::ED25519_PUB, &key.verifying_key().to_bytes());
+            let doc = json!({
+                "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/ed25519-2020/v1"],
+                "id": did,
+                "verificationMethod": [{ "id": format!("{did}#agent"), "type": "Ed25519VerificationKey2020", "controller": did, "publicKeyMultibase": multibase }],
+                "assertionMethod": [format!("{did}#agent")]
+            });
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+        }
+        _ => usage(),
+    }
+    Ok(())
+}
+
+fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
+    let mut flags = HashMap::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let name = arg
+            .strip_prefix("--")
+            .ok_or_else(|| anyhow!("unexpected argument {arg}"))?;
+        let value = it.next().ok_or_else(|| anyhow!("--{name} needs a value"))?;
+        flags.insert(name.to_string(), value.clone());
+    }
+    Ok(flags)
+}
+
+fn usage() -> ! {
+    eprintln!(
+        "usage:
+  enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+  enroll-wallet enroll --invitation <url> --agent <did:web> [--key …]
+  enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
+  enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+  enroll-wallet did-doc --key <pem> --origin <https://service>"
+    );
+    std::process::exit(2)
+}

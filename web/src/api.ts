@@ -1,0 +1,85 @@
+/** The CA's JSON API (src/http.rs). */
+
+export type Invitation = { id: string; url: string; expires: number; qr_svg: string };
+
+export type Certificate = {
+  serial: string;
+  profile: "participant" | "agent";
+  identifier: string;
+  key: string;
+  fingerprint: string;
+  method: string;
+  policy: string;
+  policy_label: string;
+  issued: number;
+  not_after: number;
+  acked: boolean;
+  renews: string | null;
+  revoked: { at: number; reason: string } | null;
+  chain_pem: string;
+};
+
+export type Enrollment = {
+  id: string;
+  email: string;
+  step: "verify" | "connect" | "confirm" | "issuing" | "issued";
+  verified: boolean;
+  code_live: boolean;
+  invitation_expires: number;
+  fingerprint: string | null;
+  pending_key: string | null;
+  error: string | null;
+  certificate: Certificate | null;
+};
+
+export type CaInfo = {
+  did: string;
+  origin: string;
+  protocol: string;
+  root_fingerprint: string;
+  root_pem: string;
+  crl: string;
+  policies: { oid: string; method: string; label: string }[];
+  issued: number;
+  revoked: number;
+};
+
+export type Email = { to: string; subject: string; body: string; sent_at: number };
+
+async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(path, {
+    method,
+    headers: body === undefined ? {} : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error ?? `${res.status} ${res.statusText}`);
+  return data as T;
+}
+
+export const api = {
+  ca: () => call<CaInfo>("GET", "/api/ca"),
+  createEnrollment: (email: string) => call<{ id: string }>("POST", "/api/enrollments", { email }),
+  enrollment: (id: string) => call<Enrollment>("GET", `/api/enrollments/${id}`),
+  verifyCode: (id: string, code: string) => call("POST", `/api/enrollments/${id}/code`, { code }),
+  resendCode: (id: string) => call("POST", `/api/enrollments/${id}/code/resend`, {}),
+  enrollmentInvitation: (id: string) => call<Invitation>("POST", `/api/enrollments/${id}/invitation`, {}),
+  confirm: (id: string, fingerprint: string) => call("POST", `/api/enrollments/${id}/confirm`, { fingerprint }),
+  revoke: (id: string) => call("POST", `/api/enrollments/${id}/revoke`, {}),
+  publicInvitation: () => call<Invitation>("POST", "/api/invitations", {}),
+  certificates: () => call<Certificate[]>("GET", "/api/certificates"),
+  outbox: () => call<Email[]>("GET", "/api/outbox"),
+};
+
+export function date(unix: number) {
+  return new Date(unix * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+export function dateTime(unix: number) {
+  return new Date(unix * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/** Shell quoting for the commands we show. */
+export function sh(s: string) {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}

@@ -1,0 +1,51 @@
+[package]
+name = "ca-example-cawg"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "An example CAWG certificate authority that enrolls wallets over DIDComm v2 (CAWG Certificate Enrollment 1.0)"
+default-run = "ca-example-cawg"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ca-example-cawg"
+path = "src/main.rs"
+
+[[bin]]
+name = "enroll-wallet"
+path = "src/bin/enroll-wallet.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bs58 = "0.5"
+# `uniffi` only switches the resolver traits to Send + Sync, which axum needs.
+didcomm = { version = "0.4.1", features = ["uniffi"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
+futures-util = "0.3"
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_json_canonicalizer = "0.3"
+sha2 = "0.10"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = "0.30"
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+x509-parser = { version = "0.18", features = ["verify"] }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,9 @@
+/target
+/data
+/wallet
+*.pem
+*.key
+!docs/**
+web/node_modules
+web/dist
+.DS_Store

@@ -1,0 +1,585 @@
+//! End to end: the CA's server and the wallet library over DIDComm v2.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use async_trait::async_trait;
+use ca_example_cawg::{
+    ca::policy,
+    didcomm::{keys, web},
+    http::{build, Config},
+    protocol::{problem, Method, Profile},
+    wallet::{self, Certificate, EnrollRequest, Problem, Prompt},
+    x509,
+};
+use ed25519_dalek::SigningKey;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+struct Ca {
+    origin: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+}
+
+impl Ca {
+    async fn start() -> Ca {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let config = Config {
+            origin: origin.clone(),
+            data_dir: dir.path().into(),
+            ca_files: None,
+            web_dist: dir.path().join("dist"),
+        };
+        let (router, _) = build(&config).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        Ca {
+            origin,
+            http: reqwest::Client::new(),
+            _dir: dir,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        self.http
+            .get(format!("{}{path}", self.origin))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let res = self
+            .http
+            .post(format!("{}{path}", self.origin))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        (res.status().as_u16(), res.json().await.unwrap())
+    }
+
+    async fn public_invitation(&self) -> String {
+        self.post("/api/invitations", json!({})).await.1["url"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The 6-digit code in the latest email to `to`.
+    async fn latest_code(&self, to: &str) -> String {
+        let outbox = self.get("/api/outbox").await;
+        let body = outbox
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["to"] == to)
+            .expect("an email")["body"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        body.split(|c: char| !c.is_ascii_digit())
+            .find(|w| w.len() == 6)
+            .expect("a code")
+            .to_string()
+    }
+
+    async fn root(&self) -> String {
+        self.get("/api/ca").await["root_fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn certificate(&self, serial: &str) -> Value {
+        self.get("/api/certificates")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["serial"] == serial)
+            .cloned()
+            .unwrap()
+    }
+
+    /// Waits for the CA to record something the wallet's last message caused.
+    async fn until(&self, serial: &str, f: impl Fn(&Value) -> bool) -> Value {
+        for _ in 0..50 {
+            let c = self.certificate(serial).await;
+            if f(&c) {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!(
+            "certificate {serial} never reached the expected state: {}",
+            self.certificate(serial).await
+        );
+    }
+
+    async fn crl_serials(&self) -> Vec<String> {
+        let der = self
+            .http
+            .get(format!("{}/crl", self.origin))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        use x509_parser::prelude::FromDer;
+        let (_, crl) =
+            x509_parser::revocation_list::CertificateRevocationList::from_der(&der).unwrap();
+        crl.iter_revoked_certificates()
+            .map(|r| x509::hex(r.raw_serial()))
+            .collect()
+    }
+}
+
+/// Reads email codes from the CA's outbox (wrong first, if asked), and
+/// reports fingerprints on a channel.
+struct TestPrompt {
+    ca: Arc<Ca>,
+    wrong_first: bool,
+    fingerprints: Option<mpsc::UnboundedSender<String>>,
+    retries: Vec<String>,
+}
+
+#[async_trait]
+impl Prompt for TestPrompt {
+    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String> {
+        if let Some(why) = retry {
+            self.retries.push(why.to_string());
+        }
+        let code = self.ca.latest_code(sent_to).await;
+        if self.wrong_first && self.retries.is_empty() {
+            return Ok(if code == "000000" {
+                "111111".into()
+            } else {
+                "000000".into()
+            });
+        }
+        Ok(code)
+    }
+
+    fn fingerprint(&mut self, fingerprint: &str) {
+        if let Some(tx) = &self.fingerprints {
+            let _ = tx.send(fingerprint.to_string());
+        }
+    }
+}
+
+fn prompt(ca: &Arc<Ca>) -> TestPrompt {
+    TestPrompt {
+        ca: ca.clone(),
+        wrong_first: false,
+        fingerprints: None,
+        retries: vec![],
+    }
+}
+
+fn new_key() -> SigningKey {
+    SigningKey::generate(&mut rand_core::OsRng)
+}
+
+fn participant<'a>(
+    url: &'a str,
+    identifier: &'a str,
+    key: &'a SigningKey,
+    roots: Option<Vec<String>>,
+) -> EnrollRequest<'a> {
+    EnrollRequest {
+        invitation_url: url,
+        profile: Profile::Participant,
+        identifier,
+        key,
+        proofing: vec![Method::Enrollment, Method::EmailCode],
+        renews: None,
+        accepted_roots: roots,
+    }
+}
+
+fn problem_code(e: &anyhow::Error) -> String {
+    e.downcast_ref::<Problem>()
+        .map(|p| p.code.clone())
+        .unwrap_or_else(|| format!("not a problem report: {e:#}"))
+}
+
+fn leaf(cert: &Certificate) -> x509::LeafInfo {
+    x509::leaf_info(&x509::pem_chain(&cert.chain_pem).unwrap()[0]).unwrap()
+}
+
+#[tokio::test]
+async fn web_enrollment_issues_after_the_fingerprint_is_confirmed() {
+    let ca = Arc::new(Ca::start().await);
+    let (_, created) = ca
+        .post("/api/enrollments", json!({ "email": "Pat@Example.com" }))
+        .await;
+    let id = created["id"].as_str().unwrap().to_string();
+
+    // No invitation before the email is verified.
+    assert_eq!(
+        ca.post(&format!("/api/enrollments/{id}/invitation"), json!({}))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        ca.post(
+            &format!("/api/enrollments/{id}/code"),
+            json!({ "code": "nope" })
+        )
+        .await
+        .0,
+        400
+    );
+    let code = ca.latest_code("pat@example.com").await;
+    assert_eq!(
+        ca.post(
+            &format!("/api/enrollments/{id}/code"),
+            json!({ "code": code })
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        ca.get(&format!("/api/enrollments/{id}")).await["step"],
+        "connect"
+    );
+
+    let (_, invitation) = ca
+        .post(&format!("/api/enrollments/{id}/invitation"), json!({}))
+        .await;
+    let url = invitation["url"].as_str().unwrap().to_string();
+    assert!(invitation["qr_svg"].as_str().unwrap().starts_with("<?xml"));
+
+    let key = new_key();
+    let (tx, mut fingerprints) = mpsc::unbounded_channel();
+    let root = ca.root().await;
+    let wallet = {
+        let (ca, url, key) = (ca.clone(), url.clone(), key.clone());
+        tokio::spawn(async move {
+            let mut p = TestPrompt {
+                ca: ca.clone(),
+                wrong_first: false,
+                fingerprints: Some(tx),
+                retries: vec![],
+            };
+            wallet::enroll(
+                participant(&url, "mailto:pat@example.com", &key, Some(vec![root])),
+                &mut p,
+            )
+            .await
+        })
+    };
+
+    // The page shows the same fingerprint the wallet does; nothing is issued
+    // until the person confirms it there.
+    let fp = fingerprints.recv().await.unwrap();
+    let page = ca.get(&format!("/api/enrollments/{id}")).await;
+    assert_eq!(page["step"], "confirm");
+    assert_eq!(page["fingerprint"], fp.as_str());
+    assert_eq!(
+        ca.post(
+            &format!("/api/enrollments/{id}/confirm"),
+            json!({ "fingerprint": "wrong" })
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        ca.post(
+            &format!("/api/enrollments/{id}/confirm"),
+            json!({ "fingerprint": fp })
+        )
+        .await
+        .0,
+        200
+    );
+
+    let cert = wallet.await.unwrap().unwrap();
+    assert_eq!(cert.method, "enrollment");
+    let leaf = leaf(&cert);
+    assert_eq!(leaf.emails, vec!["pat@example.com"]);
+    assert_eq!(leaf.policies, vec![policy::WEB_ENROLLMENT]);
+    assert_eq!(leaf.ed25519_key, key.verifying_key().to_bytes());
+    ca.until(&cert.serial, |c| c["acked"] == true).await;
+    assert_eq!(
+        ca.get(&format!("/api/enrollments/{id}")).await["step"],
+        "issued"
+    );
+
+    // The invitation was single-use, and the enrollment is done.
+    let again = wallet::enroll(
+        participant(&url, "mailto:pat@example.com", &new_key(), None),
+        &mut prompt(&ca),
+    )
+    .await;
+    assert!(again.is_err());
+    assert_eq!(
+        ca.post(&format!("/api/enrollments/{id}/invitation"), json!({}))
+            .await
+            .0,
+        400
+    );
+}
+
+#[tokio::test]
+async fn an_enrollment_invitation_only_works_for_its_verified_email() {
+    let ca = Arc::new(Ca::start().await);
+    let id = ca
+        .post("/api/enrollments", json!({ "email": "pat@example.com" }))
+        .await
+        .1["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let code = ca.latest_code("pat@example.com").await;
+    ca.post(
+        &format!("/api/enrollments/{id}/code"),
+        json!({ "code": code }),
+    )
+    .await;
+    let url = ca
+        .post(&format!("/api/enrollments/{id}/invitation"), json!({}))
+        .await
+        .1["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let err = wallet::enroll(
+        participant(&url, "mailto:mallory@example.com", &new_key(), None),
+        &mut prompt(&ca),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(problem_code(&err), problem::ENROLLMENT_NOT_FOUND);
+    assert!(ca.get(&format!("/api/enrollments/{id}")).await["error"].is_string());
+}
+
+#[tokio::test]
+async fn email_code_renewal_and_revocation() {
+    let ca = Arc::new(Ca::start().await);
+    let root = ca.root().await;
+
+    // email-code, with one wrong try.
+    let key = new_key();
+    let url = ca.public_invitation().await;
+    let mut p = TestPrompt {
+        ca: ca.clone(),
+        wrong_first: true,
+        fingerprints: None,
+        retries: vec![],
+    };
+    let cert = wallet::enroll(
+        participant(
+            &url,
+            "mailto:sam@example.com",
+            &key,
+            Some(vec![root.clone()]),
+        ),
+        &mut p,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p.retries.len(), 1, "one wrong code, then the right one");
+    assert_eq!(cert.method, "email-code");
+    assert_eq!(leaf(&cert).policies, vec![policy::EMAIL_CODE]);
+    ca.until(&cert.serial, |c| c["acked"] == true).await;
+
+    // The same key can't be certified for someone else.
+    let url = ca.public_invitation().await;
+    let err = wallet::enroll(
+        participant(&url, "mailto:other@example.com", &key, None),
+        &mut prompt(&ca),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(problem_code(&err), problem::KEY_REUSED);
+
+    // A wallet that can only do web enrollment is sent to the website.
+    let url = ca.public_invitation().await;
+    let mut only_web = participant(&url, "mailto:sam@example.com", &key, None);
+    only_web.proofing = vec![Method::Enrollment];
+    assert_eq!(
+        problem_code(
+            &wallet::enroll(only_web, &mut prompt(&ca))
+                .await
+                .unwrap_err()
+        ),
+        problem::ENROLLMENT_NOT_FOUND
+    );
+
+    // Renewal needs the old key's prior-proof.
+    let new = new_key();
+    let url = ca.public_invitation().await;
+    let mut forged = participant(&url, "mailto:sam@example.com", &new, None);
+    let stranger = new_key();
+    forged.renews = Some((&cert.serial, &stranger));
+    assert_eq!(
+        problem_code(&wallet::enroll(forged, &mut prompt(&ca)).await.unwrap_err()),
+        problem::KEY_BINDING
+    );
+
+    let url = ca.public_invitation().await;
+    let mut renew = participant(
+        &url,
+        "mailto:sam@example.com",
+        &new,
+        Some(vec![root.clone()]),
+    );
+    renew.renews = Some((&cert.serial, &key));
+    let renewed = wallet::enroll(renew, &mut prompt(&ca)).await.unwrap();
+    assert_eq!(renewed.method, "renewal");
+    assert_eq!(
+        leaf(&renewed).policies,
+        vec![policy::EMAIL_CODE],
+        "a renewal keeps the original assurance"
+    );
+    let old = ca.until(&cert.serial, |c| c["revoked"].is_object()).await;
+    assert_eq!(old["revoked"]["reason"], "superseded");
+    assert!(ca.crl_serials().await.contains(&cert.serial));
+
+    // Revoking needs the certificate's own key.
+    let url = ca.public_invitation().await;
+    let err = wallet::revoke(&url, &key, &renewed.serial, "keyCompromise")
+        .await
+        .unwrap_err();
+    assert_eq!(problem_code(&err), problem::KEY_BINDING);
+    let url = ca.public_invitation().await;
+    wallet::revoke(&url, &new, &renewed.serial, "keyCompromise")
+        .await
+        .unwrap();
+    assert_eq!(
+        ca.certificate(&renewed.serial).await["revoked"]["reason"],
+        "keyCompromise"
+    );
+    assert!(ca.crl_serials().await.contains(&renewed.serial));
+
+    // A revoked certificate can't be renewed.
+    let url = ca.public_invitation().await;
+    let fresh = new_key();
+    let mut renew = participant(&url, "mailto:sam@example.com", &fresh, None);
+    renew.renews = Some((&renewed.serial, &new));
+    assert_eq!(
+        problem_code(&wallet::enroll(renew, &mut prompt(&ca)).await.unwrap_err()),
+        problem::RENEWAL_REFUSED
+    );
+}
+
+#[tokio::test]
+async fn a_wallet_refuses_a_chain_from_an_unexpected_root_and_the_ca_revokes_it() {
+    let ca = Arc::new(Ca::start().await);
+    let url = ca.public_invitation().await;
+    let err = wallet::enroll(
+        participant(
+            &url,
+            "mailto:kim@example.com",
+            &new_key(),
+            Some(vec!["not-this-root".into()]),
+        ),
+        &mut prompt(&ca),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not one this wallet trusts"),
+        "{err:#}"
+    );
+    let certs = ca.get("/api/certificates").await;
+    let serial = certs[0]["serial"].as_str().unwrap().to_string();
+    let c = ca.until(&serial, |c| c["revoked"].is_object()).await;
+    assert_eq!(c["revoked"]["reason"], "cessationOfOperation");
+}
+
+#[tokio::test]
+async fn an_agent_is_certified_for_the_key_its_did_web_lists() {
+    let ca = Arc::new(Ca::start().await);
+    let key = new_key();
+
+    // The service publishes its did:web with the agent key.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service_origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let did = web::did_from_origin(&service_origin);
+    let multibase = keys::multibase(&keys::ED25519_PUB, &key.verifying_key().to_bytes());
+    let doc = json!({
+        "id": did,
+        "verificationMethod": [{ "id": "#agent", "type": "Ed25519VerificationKey2020", "controller": did, "publicKeyMultibase": multibase }],
+        "assertionMethod": ["#agent"]
+    });
+    let app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || async move { axum::Json(doc) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let request = |url: &'static str, key: &'static SigningKey| EnrollRequest {
+        invitation_url: url,
+        profile: Profile::Agent,
+        identifier: Box::leak(did.clone().into_boxed_str()),
+        key,
+        proofing: vec![Method::DidWeb],
+        renews: None,
+        accepted_roots: None,
+    };
+    let key: &'static SigningKey = Box::leak(Box::new(key));
+    let url: &'static str = Box::leak(ca.public_invitation().await.into_boxed_str());
+    let cert = wallet::enroll(request(url, key), &mut prompt(&ca))
+        .await
+        .unwrap();
+    let leaf = leaf(&cert);
+    assert_eq!(leaf.uris, vec![format!("{service_origin}/")]);
+    assert!(leaf.emails.is_empty());
+    assert_eq!(leaf.policies, vec![policy::DID_WEB]);
+
+    // A key the did:web doesn't list is refused.
+    let other: &'static SigningKey = Box::leak(Box::new(new_key()));
+    let url: &'static str = Box::leak(ca.public_invitation().await.into_boxed_str());
+    let err = wallet::enroll(request(url, other), &mut prompt(&ca))
+        .await
+        .unwrap_err();
+    assert_eq!(problem_code(&err), problem::PROOFING_FAILED);
+}
+
+#[tokio::test]
+async fn the_ca_publishes_its_did_and_discloses_the_protocol() {
+    let ca = Arc::new(Ca::start().await);
+    let doc = ca.get("/.well-known/did.json").await;
+    let service = doc["service"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["type"] == "CawgCertificateAuthority")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        service["serviceEndpoint"]["roots"],
+        json!([ca.root().await])
+    );
+    assert_eq!(
+        service["serviceEndpoint"]["protocol"],
+        "https://cawg.io/protocols/cawg-cert-enroll/1.0"
+    );
+
+    let client = ca_example_cawg::didcomm::client::WalletClient::new();
+    let inviter = client.accept(&ca.public_invitation().await).unwrap();
+    let mut ws = client.connect(&inviter).await.unwrap();
+    let query = ws.message(
+        "https://didcomm.org/discover-features/2.0/queries",
+        json!({ "queries": [{ "feature-type": "protocol", "match": "https://cawg.io/protocols/cawg-cert-enroll/*" }] }),
+        None,
+    );
+    ws.send(query, &[]).await.unwrap();
+    let disclose = ws.recv().await.unwrap();
+    assert_eq!(
+        disclose.body["disclosures"][0]["id"],
+        "https://cawg.io/protocols/cawg-cert-enroll/1.0"
+    );
+}

@@ -1,0 +1,121 @@
+# ca-example-cawg
+
+An example CAWG certificate authority that issues certificates to wallets over **DIDComm v2**. It
+implements [CAWG Certificate Enrollment 1.0](docs/cawg-cert-enroll-1.0.md): a wallet sends a CSR
+for a key that never leaves it, proves it holds the key and who it is, and gets back an X.509
+certificate it can use to sign CAWG identity assertions (`cawg.x509.cose`) in C2PA manifests, for
+example with [did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron).
+
+The website is **NotSSL Example**. Its design is copied from NotSSL, the certificate site in
+[consent-a-tron](https://github.com/Cognitive-Proof/consent-a-tron) (`crates/cert-site`).
+
+**For testing only.** It issues under its own example root (or a test root you give it), and
+validators trust it only if you tell them to. It doesn't send email: codes are kept at
+`/outbox`.
+
+## What it does
+
+| | |
+|---|---|
+| **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
+| **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
+| **Certificates** | Ed25519 leaves. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. Each carries a CRL distribution point and a certificate policy naming its proofing method. |
+| **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. |
+| **Transparency** | `/certificates` lists everything issued. |
+| **CA identity** | `did:web` at `/.well-known/did.json`, with DIDComm endpoints and a `CawgCertificateAuthority` service naming the root's fingerprint. The root is at `/ca.pem`. |
+
+Certificate policies (UUID-based `2.25` OIDs, so they need no registration):
+
+| Proofing | OID |
+|---|---|
+| Web enrollment | `2.25.120448505483828851554523113490993960831` |
+| Email code | `2.25.9061689272360440753207303963379542560` |
+| did:web (agents) | `2.25.111539598291638641373769653813166272438` |
+
+A renewal keeps the policy of the certificate it renews, and renewal without new proofing stops
+two years after the identity was last proofed.
+
+## Run it
+
+```bash
+cd web && npm install && npm run build && cd ..
+cargo run
+```
+
+Then open http://localhost:4011. The first start creates an example root in `data/pki/`, the CA's
+DID keys and `data/state.json`.
+
+| Env | Default | |
+|---|---|---|
+| `PORT` | `4011` | |
+| `PUBLIC_ORIGIN` | `http://localhost:$PORT` | The origin wallets reach the CA at. Sets the `did:web`, DIDComm endpoints, invitation links and the CRL URL. |
+| `DATA_DIR` | `./data` | State, the generated root, the CA's DID keys. |
+| `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` for the CRL. |
+| `WEB_DIST` | `./web/dist` | The built front end. |
+
+For live front-end editing, run `npm run dev` in `web/` (port 4014; the API and DIDComm are
+proxied to 4011).
+
+## Try it with the test wallet
+
+`enroll-wallet` is a command-line DIDComm wallet that does the applicant's side. The enrollment
+page and `/wallet` show the exact command with their invitation, for example:
+
+```bash
+cargo run --bin enroll-wallet -- enroll --invitation '<url>' --email you@example.com --root <root fingerprint>
+```
+
+It creates `wallet/key.pem` (Ed25519) on first use, prints the key fingerprint to check on the
+page, and writes `wallet/<serial>.chain.pem`. Without `--root` it accepts any root the chain builds
+to. Other commands:
+
+```bash
+cargo run --bin enroll-wallet -- renew  --invitation '<url>' --email you@example.com --serial <serial> --old-key wallet/key.pem --key wallet/key2.pem
+cargo run --bin enroll-wallet -- revoke --invitation '<url>' --serial <serial> --key wallet/key2.pem
+cargo run --bin enroll-wallet -- did-doc --key agent.pem --origin https://service.example   # a did.json for an agent
+cargo run --bin enroll-wallet -- enroll --invitation '<url>' --agent did:web:service.example --key agent.pem
+```
+
+Each invitation works for one wallet: get a new one for each command.
+
+## Layout
+
+| Path | |
+|---|---|
+| `src/didcomm/` | DIDComm v2 (on the `didcomm` crate): did:peer:2 and did:peer:4, did:web, Out-of-Band 2.0, authcrypt only, and `did:key` message proofs in attachments. Adapted from did-com-o-tron's agent. |
+| `src/enroll.rs` | The CA's side: one task per invitation runs `request` → `challenge` → `response` → (`status`) → `issue` → `ack`, or `revoke`. Also the web enrollment. |
+| `src/wallet.rs` | The applicant's side, used by `enroll-wallet` and the tests: CSR, proofs, chain checks. |
+| `src/ca.rs`, `src/x509.rs` | Root, leaf issuance, certificate policies and the CRL (rcgen); CSR, leaf and chain checks (x509-parser). |
+| `src/http.rs` | JSON API, DIDComm HTTP and WebSocket endpoints, public CA files, the front end. |
+| `web/` | The React front end. The home page and `styles.css` are NotSSL's; the flow pages use NotSSL's enrollment-page styles (`flow.css`). |
+| `docs/cawg-cert-enroll-1.0.md` | The protocol. |
+| `tests/enroll.rs` | End to end, server and wallet over DIDComm. |
+
+## Tests
+
+```bash
+cargo test
+```
+
+The end-to-end tests cover:
+- web enrollment, with the fingerprint confirmed on the page and the invitation single-use;
+- an invitation used with another email;
+- email codes, with a retry;
+- refusing a key already certified for someone else;
+- renewal, with and without a valid prior proof, and the old certificate superseded;
+- revocation by the right and the wrong key, and the CRL;
+- a wallet refusing an unexpected root, after which the CA revokes the certificate;
+- `did:web` agents, with a listed and an unlisted key;
+- the DID document and Discover Features.
+
+## Not implemented
+
+- The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
+- P-256 keys. Leaves are Ed25519 only.
+- OCSP. Revocation is CRL only.
+- Real email delivery, and identity checks beyond an email (NotSSL's LOA2 flow adds payment and
+  ID checks).
+
+## License
+
+Apache-2.0 OR MIT.
