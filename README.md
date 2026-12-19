@@ -10,8 +10,8 @@ The website is **NotSSL Example**. Its design is copied from NotSSL, the certifi
 [consent-a-tron](https://github.com/Cognitive-Proof/consent-a-tron) (`crates/cert-site`).
 
 **For testing only.** It issues under its own example root (or a test root you give it), and
-validators trust it only if you tell them to. It doesn't send email: codes are kept at
-`/outbox`.
+validators trust it only if you tell them to. It sends email through [Resend](https://resend.com)
+when given a key; without one, codes are kept at `/outbox`.
 
 ## What it does
 
@@ -52,9 +52,26 @@ DID keys and `data/state.json`.
 | `DATA_DIR` | `./data` | State, the generated root, the CA's DID keys. |
 | `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` for the CRL. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
+| `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
+| `EMAIL_FROM` | `NotSSL Example <onboarding@resend.dev>` | The sender for Resend. Its domain must be verified in your Resend account. |
 
 For live front-end editing, run `npm run dev` in `web/` (port 4014; the API and DIDComm are
 proxied to 4011).
+
+`GET /health` answers `ok`.
+
+### With Docker
+
+```bash
+docker build -t ca-example-cawg .
+```
+
+```bash
+docker run -p 8080:8080 -v ca-data:/data -e PUBLIC_ORIGIN=http://localhost:8080 ca-example-cawg
+```
+
+The image listens on 8080 and keeps its state in `/data`; mount a volume there. For `CA_CERT` and
+`CA_KEY`, mount the PEM files and point the variables at them. The image also has `enroll-wallet`.
 
 ## Try it with the test wallet
 
@@ -113,7 +130,7 @@ The end-to-end tests cover:
 - The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
 - P-256 keys. Leaves are Ed25519 only.
 - OCSP. Revocation is CRL only.
-- Real email delivery, and identity checks beyond an email (NotSSL's LOA2 flow adds payment and
+- Identity checks beyond an email (NotSSL's LOA2 flow adds payment and
   ID checks).
 
 ## License

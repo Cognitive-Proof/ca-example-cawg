@@ -29,6 +29,7 @@ use crate::{
         keys::KeyPair,
     },
     enroll::{self, InvitationView, Service},
+    mail::Resend,
     protocol::PIURI,
     store::{CertRecord, Store},
 };
@@ -42,6 +43,8 @@ pub struct Config {
     pub ca_files: Option<(PathBuf, PathBuf)>,
     /// The built front end (`web/dist`).
     pub web_dist: PathBuf,
+    /// Sends real email when set; otherwise the outbox at /outbox stands in.
+    pub resend: Option<Resend>,
 }
 
 type AppState = Arc<Service>;
@@ -63,10 +66,11 @@ pub fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         service_keys(&config.data_dir)?,
         Service::ca_service(&[ca.root_fingerprint()], &origin),
     ));
-    let service = Service::new(agent, ca, store, &origin);
+    let service = Service::new(agent, ca, store, &origin, config.resend.clone());
 
     let index = config.web_dist.join("index.html");
     let router = Router::new()
+        .route("/health", get(|| async { "ok" }))
         .route("/.well-known/did.json", get(did_json))
         .route("/didcomm", post(didcomm_http))
         .route("/didcomm/ws", get(didcomm_ws))
@@ -167,6 +171,7 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
         ],
         "issued": issued,
         "revoked": revoked,
+        "email": if svc.resend.is_some() { "resend" } else { "outbox" },
     }))
 }
 
@@ -181,7 +186,9 @@ async fn create_enrollment(
     State(svc): State<AppState>,
     Json(body): Json<NewEnrollment>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(json!({ "id": svc.create_enrollment(&body.email)? })))
+    Ok(Json(
+        json!({ "id": svc.create_enrollment(&body.email).await? }),
+    ))
 }
 
 async fn get_enrollment(
@@ -238,7 +245,7 @@ async fn resend_code(
     State(svc): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    svc.send_web_code(&id)?;
+    svc.send_web_code(&id).await?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -343,12 +350,19 @@ async fn chain_pem(
         .into_response())
 }
 
-async fn outbox(State(svc): State<AppState>) -> Json<Value> {
+/// The outbox, only while email isn't really sent. With Resend on it
+/// would show who enrolled, so it's off.
+async fn outbox(State(svc): State<AppState>) -> Result<Json<Value>, ApiError> {
+    if svc.resend.is_some() {
+        return Err(ApiError::not_found(
+            "this CA sends real email, so there is no public outbox",
+        ));
+    }
     let mut list: Vec<Value> = svc.store.read(|s| {
         s.outbox.iter().map(|e| json!({ "to": e.to, "subject": e.subject, "body": e.body, "sent_at": e.sent_at })).collect()
     });
     list.reverse();
-    Json(json!(list))
+    Ok(Json(json!(list)))
 }
 
 // ---- DIDComm ----

@@ -9,10 +9,16 @@
 //! - `CA_CERT` and `CA_KEY`: PEM files of an existing root to issue under
 //!   (e.g. a CAWG test root) instead of the generated one
 //! - `WEB_DIST` (default `./web/dist`): the built front end
+//! - `RESEND_API_KEY`: send email through Resend. Without it, email only
+//!   goes to the outbox at /outbox
+//! - `EMAIL_FROM`: the sender for Resend, on a domain verified there
 
 use std::path::PathBuf;
 
-use ca_example_cawg::http::{build, Config};
+use ca_example_cawg::{
+    http::{build, Config},
+    mail::Resend,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -41,7 +47,12 @@ async fn main() -> anyhow::Result<()> {
         web_dist: std::env::var("WEB_DIST")
             .map(PathBuf::from)
             .unwrap_or_else(|_| "web/dist".into()),
+        resend: Resend::from_env(),
     };
+    match &config.resend {
+        Some(r) => tracing::info!("email through Resend, from {}", r.from),
+        None => tracing::info!("no RESEND_API_KEY: email only goes to /outbox"),
+    }
     let (router, service) = build(&config)?;
     tracing::info!(
         "CA {} at {origin}, root {}",

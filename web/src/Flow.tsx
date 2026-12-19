@@ -1,9 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
-import type { Invitation } from "./api";
+import { useOutbox, type Invitation } from "./api";
 
 /** The page frame NotSSL's enrollment pages use: top bar, slim nav, a
  * navy band with the title (and a stepper), the page, and a slim footer. */
 export function FlowShell(props: { title: string; eyebrow: string; steps?: string[]; current?: number; children: ReactNode }) {
+  const outbox = useOutbox();
   useEffect(() => {
     document.title = `${props.title} · NotSSL Example`;
   }, [props.title]);
@@ -42,7 +43,7 @@ export function FlowShell(props: { title: string; eyebrow: string; steps?: strin
             <a href="/ca.pem">Root</a>
             <a href="/crl">CRL</a>
             <a href="/certificates">Certificates</a>
-            <a href="/outbox">Sent emails</a>
+            {outbox && <a href="/outbox">Sent emails</a>}
           </nav>
         </div>
       </footer>

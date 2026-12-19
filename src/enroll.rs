@@ -26,11 +26,13 @@ use crate::{
         proof::{self, PRIOR_PROOF, PROOF},
         web,
     },
+    mail::Resend,
     now_secs,
     protocol::{
         self, problem, Method, Profile, ACK, CHALLENGE, ISSUE, PROBLEM_REPORT, REQUEST, RESPONSE,
         REVOKE, STATUS,
     },
+    store::Email,
     store::{CertRecord, Enrollment, Revocation, Store},
     x509,
 };
@@ -53,6 +55,8 @@ pub struct Service {
     pub ca: Ca,
     pub store: Store,
     pub origin: String,
+    /// Sends email when set; otherwise email only goes to the outbox.
+    pub resend: Option<Resend>,
     http: reqwest::Client,
 }
 
@@ -88,7 +92,13 @@ fn refuse<T>(code: &'static str, comment: impl Into<String>) -> Result<T, Stop> 
 }
 
 impl Service {
-    pub fn new(agent: Arc<Agent>, ca: Ca, store: Store, origin: &str) -> Arc<Self> {
+    pub fn new(
+        agent: Arc<Agent>,
+        ca: Ca,
+        store: Store,
+        origin: &str,
+        resend: Option<Resend>,
+    ) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -98,7 +108,32 @@ impl Service {
             ca,
             store,
             origin: origin.trim_end_matches('/').to_string(),
+            resend,
             http,
+        })
+    }
+
+    /// Sends an email through Resend, or only keeps it in the outbox when
+    /// there is no Resend key. A body sent through Resend isn't kept: it
+    /// holds a code.
+    pub async fn send_email(&self, to: &str, subject: &str, body: &str) -> Result<()> {
+        let (body, delivery) = match &self.resend {
+            Some(resend) => {
+                resend.send(&self.http, to, subject, body).await?;
+                tracing::info!(subject, "email sent through Resend");
+                (String::new(), "resend")
+            }
+            None => {
+                tracing::info!(to, subject, "email (outbox only)");
+                (body.to_string(), "outbox")
+            }
+        };
+        self.store.record_email(Email {
+            to: to.into(),
+            subject: subject.into(),
+            body,
+            sent_at: now_secs(),
+            delivery: delivery.into(),
         })
     }
 
@@ -121,7 +156,7 @@ impl Service {
     // ---- Web enrollment ----
 
     /// Starts a web enrollment for `email` and mails it a code.
-    pub fn create_enrollment(&self, email: &str) -> Result<String> {
+    pub async fn create_enrollment(&self, email: &str) -> Result<String> {
         let email = email.trim().to_lowercase();
         if !valid_email(&email) {
             bail!("enter a valid email address");
@@ -145,7 +180,7 @@ impl Service {
         };
         self.store
             .write(|s| s.enrollments.insert(id.clone(), enrollment))?;
-        self.send_web_code(&id)?;
+        self.send_web_code(&id).await?;
         Ok(id)
     }
 
@@ -154,7 +189,7 @@ impl Service {
     }
 
     /// Mails a fresh 6-digit code for the website.
-    pub fn send_web_code(&self, id: &str) -> Result<()> {
+    pub async fn send_web_code(&self, id: &str) -> Result<()> {
         let code = six_digits();
         let email = self.store.write(|s| {
             let e = s
@@ -169,11 +204,12 @@ impl Service {
             e.code_attempts = 0;
             Ok(e.email.clone())
         })??;
-        self.store.send_email(
+        self.send_email(
             &email,
             "Your NotSSL verification code",
             &format!("Your NotSSL verification code is {code}.\n\nEnter it on the enrollment page. It expires in 24 hours."),
         )
+        .await
     }
 
     /// Checks the code entered on the website.
@@ -474,13 +510,14 @@ impl Conn {
             let email = req.identifier.trim_start_matches("mailto:");
             let code = six_digits();
             code_hash = Some(sha256(&code));
-            self.svc.store.send_email(
+            self.svc.send_email(
                 email,
                 "Your NotSSL enrollment code",
                 &format!(
                     "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 24 hours. If it wasn't you, ignore this email."
                 ),
-            )?;
+            )
+            .await?;
             body["sent_to"] = json!(email);
         }
         let challenge = Message::build(new_id(), CHALLENGE.into(), body)

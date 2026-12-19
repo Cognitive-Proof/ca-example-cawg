@@ -1,0 +1,10 @@
+target
+data
+wallet
+web/node_modules
+web/dist
+**/*.pem
+**/*.key
+.git
+.env
+.DS_Store

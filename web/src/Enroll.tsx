@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, date, sh, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
+import { api, date, sh, useOutbox, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
 const STEPS = ["Email", "Verify", "Connect wallet", "Confirm key", "Certificate"];
@@ -86,6 +86,7 @@ export function EnrollPage({ id }: { id: string }) {
 }
 
 function Verify({ e, onDone }: { e: Enrollment; onDone: () => void }) {
+  const outbox = useOutbox();
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
@@ -104,9 +105,12 @@ function Verify({ e, onDone }: { e: Enrollment; onDone: () => void }) {
       <p className="lead">
         We sent a 6-digit code to <strong>{e.email}</strong>. It expires 24 hours after it was sent.
       </p>
-      <div className="notice test">
-        Example CA: no email is really sent. The code is in <a href="/outbox">Sent emails</a>.
-      </div>
+      {outbox === true && (
+        <div className="notice test">
+          Example CA: no email is really sent. The code is in <a href="/outbox">Sent emails</a>.
+        </div>
+      )}
+      {outbox === false && <p className="small muted">Not there? Check your spam folder, or send a new code.</p>}
       {error && <div className="notice error">{error}</div>}
       <form onSubmit={submit}>
         <label htmlFor="code">Verification code</label>
