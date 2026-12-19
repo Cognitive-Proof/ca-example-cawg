@@ -1,5 +1,7 @@
 /** The CA's JSON API (src/http.rs). */
 
+import { useEffect, useState } from "react";
+
 export type Invitation = { id: string; url: string; expires: number; qr_svg: string };
 
 export type Certificate = {
@@ -42,6 +44,8 @@ export type CaInfo = {
   policies: { oid: string; method: string; label: string }[];
   issued: number;
   revoked: number;
+  /** `resend`: real email, no public outbox. `outbox`: nothing is sent; codes are at /outbox. */
+  email: "resend" | "outbox";
 };
 
 export type Email = { to: string; subject: string; body: string; sent_at: number };
@@ -70,6 +74,21 @@ export const api = {
   certificates: () => call<Certificate[]>("GET", "/api/certificates"),
   outbox: () => call<Email[]>("GET", "/api/outbox"),
 };
+
+let caInfo: Promise<CaInfo> | undefined;
+
+/**
+ * Whether the public outbox is on (no real email is sent). `null` until
+ * known, so links to it don't flash on a CA that sends real email.
+ */
+export function useOutbox(): boolean | null {
+  const [on, setOn] = useState<boolean | null>(null);
+  useEffect(() => {
+    caInfo ??= api.ca();
+    caInfo.then((ca) => setOn(ca.email === "outbox")).catch(() => setOn(false));
+  }, []);
+  return on;
+}
 
 export function date(unix: number) {
   return new Date(unix * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

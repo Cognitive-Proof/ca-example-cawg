@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, dateTime, date, sh, type CaInfo, type Invitation } from "./api";
+import { api, dateTime, date, sh, useOutbox, type CaInfo, type Invitation } from "./api";
 import { CertCard } from "./Enroll";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
@@ -192,6 +192,23 @@ export function CertificatesPage() {
 
 /** /outbox: the emails this example would have sent. */
 export function OutboxPage() {
+  const outbox = useOutbox();
+  if (outbox === false) {
+    return (
+      <FlowShell eyebrow="Example CA" title="Sent emails">
+        <div className="layout single">
+          <div className="card">
+            <h2>No public outbox</h2>
+            <p className="lead">This CA sends real email, so the messages it sends aren't shown here. Look for the code in your inbox.</p>
+          </div>
+        </div>
+      </FlowShell>
+    );
+  }
+  return outbox ? <Outbox /> : null;
+}
+
+function Outbox() {
   const { data: emails } = usePoll(api.outbox, 2000);
   return (
     <FlowShell eyebrow="Example CA" title="Sent emails">

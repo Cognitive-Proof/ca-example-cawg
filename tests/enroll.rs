@@ -8,6 +8,7 @@ use ca_example_cawg::{
     ca::policy,
     didcomm::{keys, web},
     http::{build, Config},
+    mail::Resend,
     protocol::{problem, Method, Profile},
     wallet::{self, Certificate, EnrollRequest, Problem, Prompt},
     x509,
@@ -24,6 +25,10 @@ struct Ca {
 
 impl Ca {
     async fn start() -> Ca {
+        Self::start_with(None).await
+    }
+
+    async fn start_with(resend: Option<Resend>) -> Ca {
         let dir = tempfile::tempdir().unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -32,6 +37,7 @@ impl Ca {
             data_dir: dir.path().into(),
             ca_files: None,
             web_dist: dir.path().join("dist"),
+            resend,
         };
         let (router, _) = build(&config).unwrap();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -582,4 +588,124 @@ async fn the_ca_publishes_its_did_and_discloses_the_protocol() {
         disclose.body["disclosures"][0]["id"],
         "https://cawg.io/protocols/cawg-cert-enroll/1.0"
     );
+}
+
+/// A stand-in for Resend's send endpoint: answers with `status` and passes
+/// on each request's Authorization header and JSON body.
+async fn mock_resend(status: u16) -> (String, mpsc::UnboundedReceiver<(String, Value)>) {
+    use axum::{http::HeaderMap, routing::post, Json, Router};
+    let (tx, rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/emails",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                let auth = headers["authorization"].to_str().unwrap().to_string();
+                tx.send((auth, body)).unwrap();
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    Json(json!({ "id": "mock" })),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/emails", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, rx)
+}
+
+fn resend(api_url: String) -> Option<Resend> {
+    Some(Resend {
+        api_key: "re_test_key".into(),
+        from: "Utopia Certificate Authority <ca@utopia-world.test>".into(),
+        api_url,
+    })
+}
+
+#[tokio::test]
+async fn with_resend_the_code_is_emailed_and_the_outbox_is_off() {
+    let (url, mut sent) = mock_resend(200).await;
+    let ca = Ca::start_with(resend(url)).await;
+    assert_eq!(ca.get("/api/ca").await["email"], "resend");
+
+    let (status, created) = ca
+        .post("/api/enrollments", json!({ "email": "Ada@Example.com" }))
+        .await;
+    assert_eq!(status, 200, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (auth, email) = sent.recv().await.unwrap();
+    assert_eq!(auth, "Bearer re_test_key");
+    assert_eq!(
+        email["from"],
+        "Utopia Certificate Authority <ca@utopia-world.test>"
+    );
+    assert_eq!(email["to"], json!(["ada@example.com"]));
+    let code = email["text"]
+        .as_str()
+        .unwrap()
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|w| w.len() == 6)
+        .expect("a code")
+        .to_string();
+
+    // Nobody can read the code, or who enrolled, from the CA.
+    let res = ca
+        .http
+        .get(format!("{}/api/outbox", ca.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 404);
+
+    let (status, _) = ca
+        .post(
+            &format!("/api/enrollments/{id}/code"),
+            json!({ "code": code }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        ca.get(&format!("/api/enrollments/{id}")).await["verified"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn a_refused_email_is_reported_to_the_applicant() {
+    let (url, _sent) = mock_resend(422).await;
+    let ca = Ca::start_with(resend(url)).await;
+    let (status, body) = ca
+        .post("/api/enrollments", json!({ "email": "ada@example.com" }))
+        .await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("could not be sent"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn without_resend_the_outbox_holds_the_email() {
+    let ca = Ca::start().await;
+    assert_eq!(ca.get("/api/ca").await["email"], "outbox");
+    ca.post("/api/enrollments", json!({ "email": "ada@example.com" }))
+        .await;
+    let outbox = ca.get("/api/outbox").await;
+    assert_eq!(outbox[0]["to"], "ada@example.com");
+    assert!(outbox[0]["body"]
+        .as_str()
+        .unwrap()
+        .contains("verification code"));
+    let health = ca
+        .http
+        .get(format!("{}/health", ca.origin))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.text().await.unwrap(), "ok");
 }

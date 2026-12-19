@@ -82,8 +82,12 @@ pub struct Revocation {
 pub struct Email {
     pub to: String,
     pub subject: String,
+    /// Empty for email sent through Resend: codes aren't kept.
     pub body: String,
     pub sent_at: i64,
+    /// `outbox` (not sent) or `resend`.
+    #[serde(default)]
+    pub delivery: String,
 }
 
 #[derive(Clone)]
@@ -122,17 +126,9 @@ impl Store {
         Ok(out)
     }
 
-    /// "Sends" an email: this example only keeps an outbox, shown at
-    /// /outbox.
-    pub fn send_email(&self, to: &str, subject: &str, body: &str) -> Result<()> {
-        tracing::info!(to, subject, "email (outbox only)");
-        self.write(|s| {
-            s.outbox.push(Email {
-                to: to.into(),
-                subject: subject.into(),
-                body: body.into(),
-                sent_at: crate::now_secs(),
-            })
-        })
+    /// Records an email in the outbox. Without Resend that is all
+    /// "sending" does, and /outbox shows it.
+    pub fn record_email(&self, email: Email) -> Result<()> {
+        self.write(|s| s.outbox.push(email))
     }
 }

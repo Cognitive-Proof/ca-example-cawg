@@ -1,3 +1,4 @@
+import { useOutbox } from "./api";
 import { Logo } from "./Logo";
 
 /** Every link without real content goes here. */
@@ -8,6 +9,7 @@ export const ENROLL = "/enroll";
 export const WALLET = "/wallet";
 
 export function TopBar() {
+  const outbox = useOutbox();
   return (
     <div className="topbar">
       <div className="wrap topbar-inner">
@@ -16,7 +18,7 @@ export function TopBar() {
         </span>
         <nav>
           <a href="/certificates">Issued certificates</a>
-          <a href="/outbox">Sent emails</a>
+          {outbox && <a href="/outbox">Sent emails</a>}
           <a href="https://github.com/Cognitive-Proof/ca-example-cawg">Source</a>
         </nav>
       </div>
@@ -58,6 +60,7 @@ const FOOTER: [string, [string, string][]][] = [
 ];
 
 export function Footer() {
+  const outbox = useOutbox();
   return (
     <footer className="footer">
       <div className="wrap">
@@ -102,7 +105,7 @@ export function Footer() {
             <a href={DEMO}>Terms</a>
             <a href={DEMO}>CPS</a>
             <a href="/certificates">Issued certificates</a>
-            <a href="/outbox">Sent emails</a>
+            {outbox && <a href="/outbox">Sent emails</a>}
           </nav>
         </div>
       </div>

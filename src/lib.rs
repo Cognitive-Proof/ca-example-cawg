@@ -14,6 +14,7 @@ pub mod ca;
 pub mod didcomm;
 pub mod enroll;
 pub mod http;
+pub mod mail;
 pub mod protocol;
 pub mod store;
 pub mod wallet;
