@@ -3,10 +3,10 @@
 //!
 //! ```text
 //! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
-//! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …]
+//! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
 //! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
 //! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
-//! enroll-wallet did-doc --key <pem> --origin <https://service>   (prints a did.json listing the key)
+//! enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]   (prints a did.json listing the key)
 //! ```
 //!
 //! Get an invitation from the CA's website: the one an enrollment shows
@@ -18,9 +18,9 @@ use std::{collections::HashMap, io::Write as _, path::PathBuf};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use ca_example_cawg::{
-    didcomm::{keys, web},
+    didcomm::{signing::PublicKey, web},
     protocol::{Method, Profile},
-    wallet::{self, EnrollRequest, Prompt},
+    wallet::{self, EnrollRequest, KeyType, Prompt},
 };
 use serde_json::json;
 
@@ -70,6 +70,7 @@ async fn main() -> Result<()> {
             .cloned()
             .ok_or_else(|| anyhow!("--{k} is required"))
     };
+    let key_type = get("key-type").map(|t| t.parse::<KeyType>()).transpose()?;
     let out = PathBuf::from(get("out").unwrap_or_else(|| "wallet".into()));
 
     match command.as_str() {
@@ -78,7 +79,7 @@ async fn main() -> Result<()> {
             let key_path = get("key")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| out.join("key.pem"));
-            let key = wallet::load_or_create_key(&key_path)?;
+            let key = wallet::load_or_create_key(&key_path, key_type)?;
             let (profile, identifier, proofing) = match (get("email"), get("agent")) {
                 (Some(email), None) => (
                     Profile::Participant,
@@ -91,23 +92,19 @@ async fn main() -> Result<()> {
             let old = if command == "renew" {
                 Some((
                     need("serial")?,
-                    wallet::load_or_create_key(&PathBuf::from(need("old-key")?))?,
+                    wallet::load_or_create_key(&PathBuf::from(need("old-key")?), None)?,
                 ))
             } else {
                 None
             };
-            println!(
-                "Key {} ({})",
-                keys::did_key(&key.verifying_key().to_bytes()),
-                key_path.display()
-            );
+            println!("Key {} ({})", key.public().did_key(), key_path.display());
             let request = EnrollRequest {
                 invitation_url: &invitation,
                 profile,
                 identifier: &identifier,
-                key: &key,
+                key: key.as_ref(),
                 proofing,
-                renews: old.as_ref().map(|(s, k)| (s.as_str(), k)),
+                renews: old.as_ref().map(|(s, k)| (s.as_str(), k.as_ref())),
                 accepted_roots: get("root").map(|r| vec![r]),
             };
             let cert = wallet::enroll(request, &mut Terminal).await?;
@@ -131,11 +128,11 @@ async fn main() -> Result<()> {
             );
         }
         "revoke" => {
-            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?))?;
+            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?), None)?;
             let serial = need("serial")?;
             wallet::revoke(
                 &need("invitation")?,
-                &key,
+                key.as_ref(),
                 &serial,
                 &get("reason").unwrap_or_else(|| "keyCompromise".into()),
             )
@@ -143,14 +140,21 @@ async fn main() -> Result<()> {
             println!("✓ Certificate {serial} revoked");
         }
         "did-doc" => {
-            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?))?;
+            let key = wallet::load_or_create_key(&PathBuf::from(need("key")?), key_type)?;
             let origin = need("origin")?;
             let did = web::did_from_origin(&origin);
-            let multibase = keys::multibase(&keys::ED25519_PUB, &key.verifying_key().to_bytes());
+            let public = key.public();
+            let (context, method) = match public {
+                PublicKey::Ed25519(_) => (
+                    "https://w3id.org/security/suites/ed25519-2020/v1",
+                    "Ed25519VerificationKey2020",
+                ),
+                PublicKey::P256(_) => ("https://w3id.org/security/multikey/v1", "Multikey"),
+            };
             let doc = json!({
-                "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/suites/ed25519-2020/v1"],
+                "@context": ["https://www.w3.org/ns/did/v1", context],
                 "id": did,
-                "verificationMethod": [{ "id": format!("{did}#agent"), "type": "Ed25519VerificationKey2020", "controller": did, "publicKeyMultibase": multibase }],
+                "verificationMethod": [{ "id": format!("{did}#agent"), "type": method, "controller": did, "publicKeyMultibase": public.multibase() }],
                 "assertionMethod": [format!("{did}#agent")]
             });
             println!("{}", serde_json::to_string_pretty(&doc)?);
@@ -177,10 +181,10 @@ fn usage() -> ! {
     eprintln!(
         "usage:
   enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
-  enroll-wallet enroll --invitation <url> --agent <did:web> [--key …]
+  enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
   enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
   enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
-  enroll-wallet did-doc --key <pem> --origin <https://service>"
+  enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]"
     );
     std::process::exit(2)
 }

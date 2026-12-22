@@ -8,10 +8,13 @@ use x509_parser::{
     certificate::X509Certificate,
     certification_request::X509CertificationRequest,
     extensions::{GeneralName, ParsedExtension},
-    oid_registry::OID_SIG_ED25519,
+    oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ED25519},
     pem::Pem,
     prelude::FromDer,
+    x509::SubjectPublicKeyInfo,
 };
+
+use crate::didcomm::signing::PublicKey;
 
 /// `documentSigning` (RFC 9336), the EKU C2PA and CAWG signers use.
 pub const EKU_DOCUMENT_SIGNING: &str = "1.3.6.1.5.5.7.3.36";
@@ -23,7 +26,7 @@ pub const EKU_EMAIL_PROTECTION: &str = "1.3.6.1.5.5.7.3.4";
 pub struct LeafInfo {
     /// Lowercase hex, no leading zero bytes stripped.
     pub serial: String,
-    pub ed25519_key: [u8; 32],
+    pub key: PublicKey,
     pub emails: Vec<String>,
     pub uris: Vec<String>,
     pub ekus: Vec<String>,
@@ -51,40 +54,41 @@ pub fn pem_chain(pem: &str) -> Result<Vec<Vec<u8>>> {
     Ok(ders)
 }
 
-/// The Ed25519 public key of a PKCS#10 CSR, after checking its signature.
-pub fn csr_ed25519_key(der: &[u8]) -> Result<[u8; 32]> {
+/// An Ed25519 or P-256 subject key.
+fn public_key(spki: &SubjectPublicKeyInfo) -> Result<PublicKey> {
+    let bytes = spki.subject_public_key.data.as_ref();
+    let algorithm = &spki.algorithm;
+    if algorithm.algorithm == OID_SIG_ED25519 {
+        let key = bytes
+            .try_into()
+            .map_err(|_| anyhow!("bad Ed25519 key length"))?;
+        return Ok(PublicKey::Ed25519(key));
+    }
+    let curve = algorithm.parameters.as_ref().and_then(|p| p.as_oid().ok());
+    if algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY && curve == Some(OID_EC_P256) {
+        return PublicKey::p256_from_sec1(bytes);
+    }
+    bail!("the key is not Ed25519 or P-256")
+}
+
+/// The public key of a PKCS#10 CSR, after checking its signature.
+pub fn csr_key(der: &[u8]) -> Result<PublicKey> {
     let (rest, csr) = X509CertificationRequest::from_der(der).map_err(|e| anyhow!("CSR: {e}"))?;
     if !rest.is_empty() {
         bail!("trailing data after the CSR");
     }
-    let spki = &csr.certification_request_info.subject_pki;
-    if spki.algorithm.algorithm != OID_SIG_ED25519 {
-        bail!("the CSR key is not Ed25519");
-    }
+    let key = public_key(&csr.certification_request_info.subject_pki).context("CSR")?;
     csr.verify_signature()
         .map_err(|e| anyhow!("the CSR signature doesn't verify: {e}"))?;
-    spki.subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .map_err(|_| anyhow!("bad Ed25519 key length"))
+    Ok(key)
 }
 
 pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|e| anyhow!("certificate: {e}"))?;
-    let spki = cert.public_key();
-    if spki.algorithm.algorithm != OID_SIG_ED25519 {
-        bail!("the certificate key is not Ed25519");
-    }
-    let ed25519_key = spki
-        .subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .map_err(|_| anyhow!("bad Ed25519 key length"))?;
+    let key = public_key(cert.public_key()).context("certificate")?;
     let mut info = LeafInfo {
         serial: hex(cert.raw_serial()),
-        ed25519_key,
+        key,
         emails: vec![],
         uris: vec![],
         ekus: vec![],

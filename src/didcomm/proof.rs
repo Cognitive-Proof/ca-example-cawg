@@ -4,8 +4,8 @@
 //! The attachment `{ "id": "proof", "data": { "json": <statement>, "jws": … } }`
 //! holds a statement naming the message (`id`, `type`, `thid`, `from`, `to`)
 //! and the SHA-256 of its body and of every other attachment, and a compact
-//! JWS with detached payload (`EdDSA`, `kid` = the did:key verification
-//! method) over the statement's JCS.
+//! JWS with detached payload (`EdDSA`, or `ES256` for a P-256 key; `kid` = the
+//! did:key verification method) over the statement's JCS.
 //!
 //! A message can carry more than one proof over the same statement:
 //! renewal adds `prior-proof`, by the old certificate's key. Proof
@@ -14,11 +14,13 @@
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use didcomm::{Attachment, AttachmentData, JsonAttachmentData, Message};
-use ed25519_dalek::{Signature, Signer as _, SigningKey, Verifier as _, VerifyingKey};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use crate::didcomm::keys;
+use crate::didcomm::{
+    keys,
+    signing::{PublicKey, WalletKey},
+};
 
 /// The proof of possession of the key being certified.
 pub const PROOF: &str = "proof";
@@ -31,7 +33,7 @@ pub const STATEMENT_TYPE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0
 
 /// Adds one proof per `(attachment id, key)` to `msg`. `from` and `to`
 /// must already be set; they are part of what is signed.
-pub fn attach(msg: &mut Message, proofs: &[(&str, &SigningKey)]) -> Result<()> {
+pub fn attach<K: WalletKey + ?Sized>(msg: &mut Message, proofs: &[(&str, &K)]) -> Result<()> {
     if msg.from.is_none() || msg.to.is_none() {
         bail!("set `from` and `to` before adding a proof");
     }
@@ -42,12 +44,10 @@ pub fn attach(msg: &mut Message, proofs: &[(&str, &SigningKey)]) -> Result<()> {
         if !PROOF_IDS.contains(id) {
             bail!("unknown proof attachment {id}");
         }
-        let kid = keys::did_key_kid(&keys::did_key(&key.verifying_key().to_bytes()))?;
-        let header = B64URL.encode(json!({ "alg": "EdDSA", "kid": kid }).to_string());
-        let signature = B64URL.encode(
-            key.sign(format!("{header}.{payload}").as_bytes())
-                .to_bytes(),
-        );
+        let public = key.public();
+        let kid = keys::did_key_kid(&public.did_key())?;
+        let header = B64URL.encode(json!({ "alg": public.alg(), "kid": kid }).to_string());
+        let signature = B64URL.encode(key.sign_jws(format!("{header}.{payload}").as_bytes()));
         let attachment = Attachment {
             id: Some(id.to_string()),
             media_type: Some("application/json".into()),
@@ -108,19 +108,19 @@ pub fn verify(msg: &Message, from: &str, id: &str) -> Result<Option<String>> {
         .ok_or_else(|| anyhow!("the JWS payload must be detached"))?;
     let header_json: Value = serde_json::from_slice(&B64URL.decode(header).context("JWS header")?)
         .context("JWS header")?;
-    if header_json["alg"] != "EdDSA" {
-        bail!("the {id} must be EdDSA");
-    }
     let kid = header_json["kid"]
         .as_str()
         .filter(|k| k.starts_with("did:key:"))
         .ok_or_else(|| anyhow!("the {id}'s kid must be a did:key"))?;
-    let key = VerifyingKey::from_bytes(&keys::did_key_ed25519(kid)?).context("did:key")?;
-    let signature = Signature::from_slice(&B64URL.decode(signature).context("JWS signature")?)
-        .context("JWS signature")?;
+    // The key decides the algorithm; the header only has to agree.
+    let key = PublicKey::from_did_key(kid)?;
+    if header_json["alg"] != key.alg() {
+        bail!("the {id} must be {}", key.alg());
+    }
+    let signature = B64URL.decode(signature).context("JWS signature")?;
     let input = format!("{header}.{}", B64URL.encode(jcs(claimed)?));
     key.verify(input.as_bytes(), &signature)
-        .map_err(|_| anyhow!("the {id}'s signature doesn't verify"))?;
+        .with_context(|| format!("the {id}"))?;
     Ok(Some(kid.to_string()))
 }
 
@@ -157,6 +157,7 @@ fn jcs(v: &Value) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
     use rand_core::OsRng;
 
     const FROM: &str = "did:peer:2.Ez6LSwallet";
@@ -188,6 +189,28 @@ mod tests {
         };
         assert_eq!(verify(&round, FROM, PROOF).unwrap(), Some(kid(&new)));
         assert_eq!(verify(&round, FROM, PRIOR_PROOF).unwrap(), Some(kid(&old)));
+    }
+
+    #[test]
+    fn a_p256_key_signs_with_es256() {
+        let key = p256::ecdsa::SigningKey::random(&mut OsRng);
+        let mut msg = signed(&[]);
+        attach(&mut msg, &[(PROOF, &key)]).unwrap();
+        let kid = keys::did_key_kid(&key.public().did_key()).unwrap();
+        assert!(kid.starts_with("did:key:zDn"));
+        assert_eq!(verify(&msg, FROM, PROOF).unwrap(), Some(kid.clone()));
+
+        // The header can't name another algorithm than the key's.
+        let mut wrong_alg = msg.clone();
+        if let AttachmentData::Json { value } = &mut wrong_alg.attachments.as_mut().unwrap()[0].data
+        {
+            let signature = value.jws.as_ref().unwrap().split_once("..").unwrap().1;
+            let header = B64URL.encode(json!({ "alg": "EdDSA", "kid": kid }).to_string());
+            value.jws = Some(format!("{header}..{signature}"));
+        }
+        assert!(verify(&wrong_alg, FROM, PROOF).is_err());
+        msg.body["nonce"] = json!("abd");
+        assert!(verify(&msg, FROM, PROOF).is_err());
     }
 
     #[test]

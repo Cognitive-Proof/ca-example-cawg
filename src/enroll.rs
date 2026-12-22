@@ -22,8 +22,8 @@ use crate::{
     ca::{self, policy, Ca, Subject},
     didcomm::{
         agent::{new_id, problem_report, Agent, Inbound, Pending},
-        keys,
         proof::{self, PRIOR_PROOF, PROOF},
+        signing::PublicKey,
         web,
     },
     mail::Resend,
@@ -346,7 +346,7 @@ impl Service {
 
     /// `did-web`: the service's did:web document, fetched from its origin,
     /// lists `key` as an assertion method.
-    async fn check_did_web(&self, did: &str, key: &[u8; 32]) -> Result<()> {
+    async fn check_did_web(&self, did: &str, key: &PublicKey) -> Result<()> {
         let url = web::did_json_url(did).ok_or_else(|| anyhow!("not a did:web"))?;
         let doc: Value = self
             .http
@@ -361,8 +361,7 @@ impl Service {
         if doc["id"] != did {
             bail!("{url} is the document of {}, not {did}", doc["id"]);
         }
-        let multibase = keys::multibase(&keys::ED25519_PUB, key);
-        let jwk_x = B64URL.encode(key);
+        let multibase = key.multibase();
         let methods = doc["verificationMethod"]
             .as_array()
             .cloned()
@@ -384,8 +383,7 @@ impl Service {
         };
         let matches = |vm: &Value| {
             vm["publicKeyMultibase"].as_str() == Some(&multibase)
-                || (vm["publicKeyJwk"]["crv"] == "Ed25519"
-                    && vm["publicKeyJwk"]["x"].as_str() == Some(&jwk_x))
+                || key.matches_jwk(&vm["publicKeyJwk"])
         };
         let listed =
             doc["assertionMethod"]
@@ -465,7 +463,7 @@ struct Request {
     profile: Profile,
     identifier: String,
     key_did: String,
-    key: [u8; 32],
+    key: PublicKey,
     method: Method,
     renews: Option<CertRecord>,
 }
@@ -504,7 +502,8 @@ impl Conn {
             CHALLENGE_TTL
         };
         let deadline = now_secs() + ttl;
-        let mut body = json!({ "nonce": nonce, "method": req.method.as_str(), "alg": ["EdDSA"] });
+        let mut body =
+            json!({ "nonce": nonce, "method": req.method.as_str(), "alg": [req.key.alg()] });
         let mut code_hash = None;
         if req.method == Method::EmailCode {
             let email = req.identifier.trim_start_matches("mailto:");
@@ -694,8 +693,18 @@ impl Conn {
         };
         let identifier = body["identifier"].as_str().unwrap_or_default().to_string();
         let key_did = body["key"].as_str().unwrap_or_default().to_string();
-        let Ok(key) = keys::did_key_ed25519(&key_did) else {
-            return refuse(problem::UNSUPPORTED_KEY, "key must be an Ed25519 did:key");
+        let key = match (PublicKey::from_did_key(&key_did), profile) {
+            (Ok(key @ PublicKey::Ed25519(_)), _) => key,
+            (Ok(key @ PublicKey::P256(_)), Profile::Agent) => key,
+            (_, Profile::Agent) => {
+                return refuse(
+                    problem::UNSUPPORTED_KEY,
+                    "key must be an Ed25519 or P-256 did:key",
+                )
+            }
+            (_, Profile::Participant) => {
+                return refuse(problem::UNSUPPORTED_KEY, "key must be an Ed25519 did:key")
+            }
         };
         let Some(csr) = attachment_bytes(msg, "csr") else {
             return refuse(
@@ -703,7 +712,7 @@ impl Conn {
                 "a base64 PKCS#10 CSR is needed in the csr attachment",
             );
         };
-        match x509::csr_ed25519_key(&csr) {
+        match x509::csr_key(&csr) {
             Ok(k) if k == key => {}
             Ok(_) => return refuse(problem::KEY_BINDING, "the CSR's key isn't body.key"),
             Err(e) => return refuse(problem::INVALID_CSR, format!("{e:#}")),

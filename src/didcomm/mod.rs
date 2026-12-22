@@ -10,4 +10,5 @@ pub mod peer;
 pub mod peer4;
 pub mod proof;
 pub mod resolver;
+pub mod signing;
 pub mod web;

@@ -4,7 +4,6 @@
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use didcomm::Message;
-use ed25519_dalek::SigningKey;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio_tungstenite::{tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
@@ -16,6 +15,7 @@ use crate::didcomm::{
     oob::Invitation,
     peer, proof,
     resolver::{Resolver, SecretStore},
+    signing::WalletKey,
 };
 
 /// A wallet's pairwise identity: a did:peer:2 with no service endpoint (it
@@ -110,7 +110,11 @@ impl WsSession {
     }
 
     /// Sends `msg`, adding a proof per `(attachment id, key)`.
-    pub async fn send(&mut self, mut msg: Message, proofs: &[(&str, &SigningKey)]) -> Result<()> {
+    pub async fn send(
+        &mut self,
+        mut msg: Message,
+        proofs: &[(&str, &dyn WalletKey)],
+    ) -> Result<()> {
         if !proofs.is_empty() {
             proof::attach(&mut msg, proofs)?;
         }

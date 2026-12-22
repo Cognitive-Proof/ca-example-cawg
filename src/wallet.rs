@@ -6,17 +6,14 @@ use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use didcomm::{Attachment, AttachmentData, Message};
-use ed25519_dalek::{Signer as _, SigningKey};
-use rcgen::{
-    CertificateParams, DistinguishedName, DnType, PublicKeyData, SignatureAlgorithm, PKCS_ED25519,
-};
+use rcgen::{CertificateParams, DistinguishedName, DnType, PublicKeyData, SignatureAlgorithm};
 use serde_json::{json, Value};
 
 use crate::{
     didcomm::{
         client::{WalletClient, WsSession},
-        keys,
         proof::{PRIOR_PROOF, PROOF},
+        signing::{PublicKey, SubjectKey, WalletKey},
         web,
     },
     now_secs,
@@ -33,11 +30,12 @@ pub struct EnrollRequest<'a> {
     pub profile: Profile,
     /// `mailto:<email>` or the service's did:web.
     pub identifier: &'a str,
-    pub key: &'a SigningKey,
+    /// Ed25519, or P-256 for an agent.
+    pub key: &'a dyn WalletKey,
     /// The proofing methods this wallet can do, most preferred first.
     pub proofing: Vec<Method>,
     /// Renewal: the old certificate's serial and key.
-    pub renews: Option<(&'a str, &'a SigningKey)>,
+    pub renews: Option<(&'a str, &'a dyn WalletKey)>,
     /// Root fingerprints this wallet trusts. `None` accepts any root that
     /// the chain builds to (trust on first use): fine for trying the
     /// example, not for a real wallet.
@@ -82,15 +80,12 @@ impl std::fmt::Display for Problem {
 impl std::error::Error for Problem {}
 
 /// A PKCS#10 CSR for `key`, signed by it.
-pub fn csr_der(key: &SigningKey, common_name: &str) -> Result<Vec<u8>> {
+pub fn csr_der(key: &dyn WalletKey, common_name: &str) -> Result<Vec<u8>> {
     let mut params = CertificateParams::default();
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, common_name);
     params.distinguished_name = dn;
-    Ok(params
-        .serialize_request(&DalekKey::new(key))?
-        .der()
-        .to_vec())
+    Ok(params.serialize_request(&CsrKey::new(key))?.der().to_vec())
 }
 
 /// How long the wallet waits for the CA to answer a message.
@@ -103,13 +98,13 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
     let client = WalletClient::new();
     let inviter = client.accept(req.invitation_url)?;
     let mut ws = client.connect(&inviter).await?;
-    let key_did = keys::did_key(&req.key.verifying_key().to_bytes());
+    let public_key = req.key.public();
 
     // request
     let mut body = json!({
         "profile": req.profile,
         "identifier": req.identifier,
-        "key": key_did,
+        "key": public_key.did_key(),
         "proofing": req.proofing.iter().map(|m| m.as_str()).collect::<Vec<_>>(),
     });
     if let Some((serial, _)) = req.renews {
@@ -138,7 +133,7 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
         .to_string();
     prompt.note(&format!("the CA chose proofing method {method}"));
 
-    let mut proofs: Vec<(&str, &SigningKey)> = vec![(PROOF, req.key)];
+    let mut proofs: Vec<(&str, &dyn WalletKey)> = vec![(PROOF, req.key)];
     if let Some((_, old)) = req.renews {
         proofs.push((PRIOR_PROOF, old));
     }
@@ -184,7 +179,7 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
             Some(pem) => pem,
             None => bail!("the issue message has no chain"),
         };
-        match check_chain(&chain_pem, &req, &key_did) {
+        match check_chain(&chain_pem, &req, &public_key) {
             Ok(root_fingerprint) => {
                 let serial = issue.body["serial"]
                     .as_str()
@@ -227,7 +222,7 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
 /// Revokes a certificate with a `revoke` signed by its key.
 pub async fn revoke(
     invitation_url: &str,
-    key: &SigningKey,
+    key: &dyn WalletKey,
     serial: &str,
     reason: &str,
 ) -> Result<()> {
@@ -242,7 +237,7 @@ pub async fn revoke(
 
 /// The issued chain must build to a trusted root, certify our key, and be
 /// the profile we asked for.
-fn check_chain(chain_pem: &str, req: &EnrollRequest, key_did: &str) -> Result<String> {
+fn check_chain(chain_pem: &str, req: &EnrollRequest, key: &PublicKey) -> Result<String> {
     let ders = x509::pem_chain(chain_pem)?;
     let root = x509::verify_chain(&ders, now_secs())?;
     if let Some(accepted) = &req.accepted_roots {
@@ -251,7 +246,7 @@ fn check_chain(chain_pem: &str, req: &EnrollRequest, key_did: &str) -> Result<St
         }
     }
     let leaf = x509::leaf_info(&ders[0])?;
-    if keys::did_key(&leaf.ed25519_key) != key_did {
+    if leaf.key != *key {
         bail!("the certificate is not for this wallet's key");
     }
     if !leaf.digital_signature
@@ -317,48 +312,98 @@ fn attachment_text(msg: &Message, id: &str) -> Option<String> {
     }
 }
 
-/// An ed25519-dalek key as rcgen's signing key, for the CSR.
-struct DalekKey<'a> {
-    key: &'a SigningKey,
-    public: [u8; 32],
+/// A wallet key as rcgen's signing key, for the CSR.
+struct CsrKey<'a> {
+    key: &'a dyn WalletKey,
+    public: SubjectKey,
 }
 
-impl<'a> DalekKey<'a> {
-    fn new(key: &'a SigningKey) -> Self {
+impl<'a> CsrKey<'a> {
+    fn new(key: &'a dyn WalletKey) -> Self {
         Self {
             key,
-            public: key.verifying_key().to_bytes(),
+            public: SubjectKey::from(&key.public()),
         }
     }
 }
 
-impl PublicKeyData for DalekKey<'_> {
+impl PublicKeyData for CsrKey<'_> {
     fn der_bytes(&self) -> &[u8] {
-        &self.public
+        self.public.der_bytes()
     }
 
     fn algorithm(&self) -> &'static SignatureAlgorithm {
-        &PKCS_ED25519
+        self.public.algorithm()
     }
 }
 
-impl rcgen::SigningKey for DalekKey<'_> {
+impl rcgen::SigningKey for CsrKey<'_> {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
-        Ok(self.key.sign(msg).to_bytes().to_vec())
+        Ok(self.key.sign_x509(msg))
     }
 }
 
-/// Reads a PKCS#8 PEM Ed25519 key, or creates one at `path`.
-pub fn load_or_create_key(path: &std::path::Path) -> Result<SigningKey> {
-    use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+/// The type of a key `load_or_create_key` creates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyType {
+    Ed25519,
+    P256,
+}
+
+impl std::str::FromStr for KeyType {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "ed25519" => Ok(Self::Ed25519),
+            "p256" | "p-256" => Ok(Self::P256),
+            _ => bail!("the key type is ed25519 or p256, not {s}"),
+        }
+    }
+}
+
+/// Reads a PKCS#8 PEM key (Ed25519 or P-256), or creates one at `path`.
+/// `key_type` is what to create (default Ed25519), and what an existing key
+/// must be if given.
+pub fn load_or_create_key(
+    path: &std::path::Path,
+    key_type: Option<KeyType>,
+) -> Result<Box<dyn WalletKey>> {
+    use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey};
     if path.exists() {
         let pem = std::fs::read_to_string(path)?;
-        return SigningKey::from_pkcs8_pem(&pem).map_err(|e| anyhow!("{}: {e}", path.display()));
+        let key: Box<dyn WalletKey> = match ed25519_dalek::SigningKey::from_pkcs8_pem(&pem) {
+            Ok(key) => Box::new(key),
+            Err(e) => match p256::ecdsa::SigningKey::from_pkcs8_pem(&pem) {
+                Ok(key) => Box::new(key),
+                Err(_) => bail!(
+                    "{}: not an Ed25519 or P-256 PKCS#8 PEM key ({e}). A P-256 key from macOS's openssl needs -pkeyopt ec_param_enc:named_curve",
+                    path.display()
+                ),
+            },
+        };
+        let found = match key.public() {
+            PublicKey::Ed25519(_) => KeyType::Ed25519,
+            PublicKey::P256(_) => KeyType::P256,
+        };
+        if key_type.is_some_and(|wanted| wanted != found) {
+            bail!("{} holds a {found:?} key", path.display());
+        }
+        return Ok(key);
     }
-    let key = SigningKey::generate(&mut rand_core::OsRng);
-    let pem = key
-        .to_pkcs8_pem(Default::default())
-        .map_err(|e| anyhow!("{e}"))?;
+    let (key, pem): (Box<dyn WalletKey>, _) = match key_type.unwrap_or(KeyType::Ed25519) {
+        KeyType::Ed25519 => {
+            let key = ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng);
+            let pem = key.to_pkcs8_pem(Default::default());
+            (Box::new(key), pem)
+        }
+        KeyType::P256 => {
+            let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+            let pem = key.to_pkcs8_pem(Default::default());
+            (Box::new(key), pem)
+        }
+    };
+    let pem = pem.map_err(|e| anyhow!("{e}"))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -374,18 +419,42 @@ pub fn load_or_create_key(path: &std::path::Path) -> Result<SigningKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::SigningKey;
 
     #[test]
     fn a_csr_carries_and_is_signed_by_the_key() {
         let key = SigningKey::generate(&mut rand_core::OsRng);
         let der = csr_der(&key, "mailto:b@example.com").unwrap();
-        assert_eq!(
-            x509::csr_ed25519_key(&der).unwrap(),
-            key.verifying_key().to_bytes()
-        );
+        assert_eq!(x509::csr_key(&der).unwrap(), key.public());
         let mut tampered = der.clone();
         let n = tampered.len() - 1;
         tampered[n] ^= 1;
-        assert!(x509::csr_ed25519_key(&tampered).is_err());
+        assert!(x509::csr_key(&tampered).is_err());
+    }
+
+    #[test]
+    fn a_p256_csr_carries_and_is_signed_by_the_key() {
+        let key = p256::ecdsa::SigningKey::random(&mut rand_core::OsRng);
+        let der = csr_der(&key, "did:web:service.example").unwrap();
+        assert_eq!(x509::csr_key(&der).unwrap(), key.public());
+        let mut tampered = der.clone();
+        let n = tampered.len() - 1;
+        tampered[n] ^= 1;
+        assert!(x509::csr_key(&tampered).is_err());
+    }
+
+    #[test]
+    fn keys_are_created_and_read_back_by_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ed, ec) = (dir.path().join("ed.pem"), dir.path().join("ec.pem"));
+        let made = load_or_create_key(&ed, None).unwrap().public();
+        assert!(matches!(made, PublicKey::Ed25519(_)));
+        assert_eq!(load_or_create_key(&ed, None).unwrap().public(), made);
+        let made = load_or_create_key(&ec, Some(KeyType::P256))
+            .unwrap()
+            .public();
+        assert!(matches!(made, PublicKey::P256(_)));
+        assert_eq!(load_or_create_key(&ec, None).unwrap().public(), made);
+        assert!(load_or_create_key(&ec, Some(KeyType::Ed25519)).is_err());
     }
 }
