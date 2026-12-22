@@ -6,7 +6,11 @@ use anyhow::Result;
 use async_trait::async_trait;
 use ca_example_cawg::{
     ca::policy,
-    didcomm::{keys, web},
+    didcomm::{
+        keys,
+        signing::{PublicKey, WalletKey},
+        web,
+    },
     http::{build, Config},
     mail::Resend,
     protocol::{problem, Method, Profile},
@@ -196,7 +200,7 @@ fn new_key() -> SigningKey {
 fn participant<'a>(
     url: &'a str,
     identifier: &'a str,
-    key: &'a SigningKey,
+    key: &'a dyn WalletKey,
     roots: Option<Vec<String>>,
 ) -> EnrollRequest<'a> {
     EnrollRequest {
@@ -315,7 +319,7 @@ async fn web_enrollment_issues_after_the_fingerprint_is_confirmed() {
     let leaf = leaf(&cert);
     assert_eq!(leaf.emails, vec!["pat@example.com"]);
     assert_eq!(leaf.policies, vec![policy::WEB_ENROLLMENT]);
-    assert_eq!(leaf.ed25519_key, key.verifying_key().to_bytes());
+    assert_eq!(leaf.key, key.public());
     ca.until(&cert.serial, |c| c["acked"] == true).await;
     assert_eq!(
         ca.get(&format!("/api/enrollments/{id}")).await["step"],
@@ -552,6 +556,140 @@ async fn an_agent_is_certified_for_the_key_its_did_web_lists() {
         .await
         .unwrap_err();
     assert_eq!(problem_code(&err), problem::PROOFING_FAILED);
+}
+
+/// Serves `doc(did)` as a service's did:web document. Returns (origin, did).
+async fn serve_did_web(doc: impl FnOnce(&str) -> Value) -> (String, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let did = web::did_from_origin(&origin);
+    let doc = doc(&did);
+    let app = axum::Router::new().route(
+        "/.well-known/did.json",
+        axum::routing::get(move || async move { axum::Json(doc) }),
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (origin, did)
+}
+
+fn p256_key() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::random(&mut rand_core::OsRng)
+}
+
+fn agent<'a>(url: &'a str, did: &'a str, key: &'a dyn WalletKey) -> EnrollRequest<'a> {
+    EnrollRequest {
+        invitation_url: url,
+        profile: Profile::Agent,
+        identifier: did,
+        key,
+        proofing: vec![Method::DidWeb],
+        renews: None,
+        accepted_roots: None,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_certified_for_a_p256_multikey() {
+    let ca = Arc::new(Ca::start().await);
+    let key = p256_key();
+    let multibase = key.public().multibase();
+    let unlisted = p256_key();
+    let not_for_assertion = unlisted.public().multibase();
+    let (origin, did) = serve_did_web(|did| {
+        json!({
+            "id": did,
+            "verificationMethod": [
+                { "id": format!("{did}#key-1"), "type": "Multikey", "controller": did, "publicKeyMultibase": multibase },
+                { "id": format!("{did}#key-2"), "type": "Multikey", "controller": did, "publicKeyMultibase": not_for_assertion },
+            ],
+            "assertionMethod": [format!("{did}#key-1")],
+            "authentication": [format!("{did}#key-2")]
+        })
+    })
+    .await;
+
+    let url = ca.public_invitation().await;
+    let cert = wallet::enroll(agent(&url, &did, &key), &mut prompt(&ca))
+        .await
+        .unwrap();
+    assert_eq!(cert.method, "did-web");
+    let info = leaf(&cert);
+    assert_eq!(info.key, key.public());
+    assert!(matches!(info.key, PublicKey::P256(_)));
+    assert_eq!(info.uris, vec![format!("{origin}/")]);
+    assert_eq!(info.policies, vec![policy::DID_WEB]);
+    assert_eq!(info.ekus, vec![x509::EKU_DOCUMENT_SIGNING]);
+    assert!(info.digital_signature && !info.is_ca);
+    ca.until(&cert.serial, |c| c["acked"] == true).await;
+
+    // Published, but not under assertionMethod.
+    let url = ca.public_invitation().await;
+    let err = wallet::enroll(agent(&url, &did, &unlisted), &mut prompt(&ca))
+        .await
+        .unwrap_err();
+    assert_eq!(problem_code(&err), problem::PROOFING_FAILED);
+
+    // Only the certificate's own key can revoke it.
+    let url = ca.public_invitation().await;
+    let err = wallet::revoke(&url, &unlisted, &cert.serial, "keyCompromise")
+        .await
+        .unwrap_err();
+    assert_eq!(problem_code(&err), problem::KEY_BINDING);
+    let url = ca.public_invitation().await;
+    wallet::revoke(&url, &key, &cert.serial, "keyCompromise")
+        .await
+        .unwrap();
+    assert!(ca.crl_serials().await.contains(&cert.serial));
+}
+
+#[tokio::test]
+async fn an_agent_is_certified_for_a_p256_jwk_and_renews() {
+    let ca = Arc::new(Ca::start().await);
+    let key = p256_key();
+    let point = key.public().spki_bytes();
+    let b64 = |b: &[u8]| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    };
+    let jwk =
+        json!({ "kty": "EC", "crv": "P-256", "x": b64(&point[1..33]), "y": b64(&point[33..]) });
+    let (_, did) = serve_did_web(|did| {
+        json!({ "id": did, "assertionMethod": [{ "id": "#key-1", "type": "JsonWebKey", "controller": did, "publicKeyJwk": jwk }] })
+    })
+    .await;
+    let url = ca.public_invitation().await;
+    let cert = wallet::enroll(agent(&url, &did, &key), &mut prompt(&ca))
+        .await
+        .unwrap();
+
+    let new = p256_key();
+    let url = ca.public_invitation().await;
+    let mut forged = agent(&url, &did, &new);
+    let stranger = p256_key();
+    forged.renews = Some((&cert.serial, &stranger));
+    let err = wallet::enroll(forged, &mut prompt(&ca)).await.unwrap_err();
+    assert_eq!(problem_code(&err), problem::KEY_BINDING);
+
+    let url = ca.public_invitation().await;
+    let mut renew = agent(&url, &did, &new);
+    renew.renews = Some((&cert.serial, &key));
+    let renewed = wallet::enroll(renew, &mut prompt(&ca)).await.unwrap();
+    assert_eq!(renewed.method, "renewal");
+    assert_eq!(leaf(&renewed).key, new.public());
+}
+
+#[tokio::test]
+async fn a_persons_certificate_is_still_ed25519_only() {
+    let ca = Arc::new(Ca::start().await);
+    let url = ca.public_invitation().await;
+    let key = p256_key();
+    let err = wallet::enroll(
+        participant(&url, "mailto:pat@example.com", &key, None),
+        &mut prompt(&ca),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(problem_code(&err), problem::UNSUPPORTED_KEY);
 }
 
 #[tokio::test]

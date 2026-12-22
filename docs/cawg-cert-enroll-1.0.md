@@ -156,7 +156,7 @@ an unsupported key type, or a key it has already certified for another identity
     "presentation": {                        // presentation: what the nested request will ask for
       "issuers": ["did:web:…"], "types": ["EmailCredential"]
     },
-    "alg": ["EdDSA"]                         // proof algorithms the CA accepts
+    "alg": ["EdDSA"]                         // proof algorithm for the requested key: ES256 for P-256
   }
 }
 ```

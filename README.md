@@ -19,7 +19,7 @@ when given a key; without one, codes are kept at `/outbox`.
 |---|---|
 | **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
 | **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
-| **Certificates** | Ed25519 leaves. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. Each carries a CRL distribution point and a certificate policy naming its proofing method. |
+| **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. Each carries a CRL distribution point and a certificate policy naming its proofing method. |
 | **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. |
 | **Transparency** | `/certificates` lists everything issued. |
 | **CA identity** | `did:web` at `/.well-known/did.json`, with DIDComm endpoints and a `CawgCertificateAuthority` service naming the root's fingerprint. The root is at `/ca.pem`. |
@@ -93,6 +93,18 @@ cargo run --bin enroll-wallet -- did-doc --key agent.pem --origin https://servic
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --agent did:web:service.example --key agent.pem
 ```
 
+An agent can have a **P-256** key instead: add `--key-type p256` when the tool creates the key (an existing PKCS#8 PEM is
+recognized by itself). `did-doc` then lists it as a `Multikey`:
+
+```bash
+cargo run --bin enroll-wallet -- did-doc --key agent.pem --key-type p256 --origin https://service.example
+cargo run --bin enroll-wallet -- enroll --invitation '<url>' --agent did:web:service.example --key agent.pem
+```
+
+The service's `did.json` must list the key under `assertionMethod`, as a `Multikey` (`publicKeyMultibase`, `zDn…`) or a
+`JsonWebKey` (`publicKeyJwk`). The proof is then `ES256`. To make the key with macOS's `openssl`, add
+`-pkeyopt ec_param_enc:named_curve`; other forms of EC key aren't read.
+
 Each invitation works for one wallet: get a new one for each command.
 
 ## Layout
@@ -122,13 +134,14 @@ The end-to-end tests cover:
 - renewal, with and without a valid prior proof, and the old certificate superseded;
 - revocation by the right and the wrong key, and the CRL;
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
-- `did:web` agents, with a listed and an unlisted key;
+- `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
+- refusing a P-256 key for a person;
 - the DID document and Discover Features.
 
 ## Not implemented
 
 - The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
-- P-256 keys. Leaves are Ed25519 only.
+- P-256 keys for people (`participant`). Only agents can have them.
 - OCSP. Revocation is CRL only.
 - Identity checks beyond an email (NotSSL's LOA2 flow adds payment and
   ID checks).

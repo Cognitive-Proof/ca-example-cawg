@@ -86,7 +86,7 @@ impl KeyPair {
     }
 }
 
-pub fn multibase(codec: &[u8; 2], key: &[u8; 32]) -> String {
+pub fn multibase(codec: &[u8; 2], key: &[u8]) -> String {
     let mut bytes = codec.to_vec();
     bytes.extend_from_slice(key);
     format!("z{}", bs58::encode(bytes).into_string())

@@ -51,7 +51,8 @@ and it must be **the email they verified on the site**.
 
 ## 4. Keys
 
-- **Ed25519 only** (no P-256). The key being certified is identified by its `did:key`
+- **Ed25519** for a person. An `agent` may use Ed25519 or P-256 (`did:key:zDn…`, compressed point; proofs
+  are then `ES256`, with the signature as the 64-byte `r || s`). The key being certified is identified by its `did:key`
   (`did:key:z6Mk…`).
 - The CSR is a PKCS#10 for that key, self-signed with it. The CA checks the signature and that
   the key is the request's `key`. The subject CN isn't used; the reference wallet puts the
@@ -100,7 +101,7 @@ wallet → ack         (after checking the chain)
 - `renews` (optional): the serial of the certificate being renewed.
 
 **challenge.** Body: `{ "nonce": "…", "method": "enrollment" | "email-code" | "did-web" |
-"renewal", "alg": ["EdDSA"] }`, plus `"sent_to": "<email>"` for `email-code`. The challenge
+"renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to": "<email>"` for `email-code`. The challenge
 lasts 15 minutes, or 24 hours for `email-code`.
 
 **response.** `thid` = the request's id. Body: `{ "nonce": "<from the challenge>" }`, plus
@@ -197,7 +198,7 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 | `<x>` | Meaning |
 |---|---|
 | `enrollment-not-found` | The invitation is for another enrollment or another email, has expired, or (on a public invitation) the wallet offered only `enrollment`. |
-| `invalid-csr`, `unsupported-key`, `key-binding` | The CSR is bad, the key isn't an Ed25519 did:key, or the CSR's key isn't `body.key`. |
+| `invalid-csr`, `unsupported-key`, `key-binding` | The CSR is bad, the key isn't an Ed25519 did:key (or, for an agent, a P-256 one), or the CSR's key isn't `body.key`. |
 | `unsupported-profile` | Bad `profile`, or an identifier in the wrong form. |
 | `key-reused` | This key is certified for another identity. |
 | `invalid-nonce`, `expired` | Wrong nonce, or too slow. |

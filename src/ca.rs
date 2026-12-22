@@ -7,12 +7,15 @@ use anyhow::{anyhow, Context as _, Result};
 use rcgen::{
     CertificateParams, CertificateRevocationListParams, CrlDistributionPoint, CustomExtension,
     DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair,
-    KeyUsagePurpose, PublicKeyData, RevocationReason, RevokedCertParams, SanType, SerialNumber,
-    SignatureAlgorithm, PKCS_ED25519,
+    KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType, SerialNumber,
 };
 use time::{Duration, OffsetDateTime};
 
-use crate::{protocol::Method, x509};
+use crate::{
+    didcomm::signing::{PublicKey, SubjectKey},
+    protocol::Method,
+    x509,
+};
 
 /// Certificate policy OIDs (UUID-based `2.25` arcs, so they need no
 /// registration): what proofing a certificate was issued after.
@@ -130,11 +133,11 @@ impl Ca {
         &self.crl_url
     }
 
-    /// Issues an Ed25519 leaf for `key`, valid until `not_after` (at most
+    /// Issues a leaf for `key`, valid until `not_after` (at most
     /// [`LEAF_DAYS`]), under `policy_oid`.
     pub fn issue(
         &self,
-        key: &[u8; 32],
+        key: &PublicKey,
         subject: Subject,
         policy_oid: &str,
         not_after: Option<i64>,
@@ -184,7 +187,7 @@ impl Ca {
             Some(t) => OffsetDateTime::from_unix_timestamp(t)?.min(max),
             None => max,
         };
-        let leaf = params.signed_by(&Ed25519Public(*key), &self.issuer)?;
+        let leaf = params.signed_by(&SubjectKey::from(key), &self.issuer)?;
         Ok(Issued {
             serial: x509::hex(&serial),
             chain_pem: format!("{}{}", leaf.pem(), self.root_pem),
@@ -217,19 +220,6 @@ impl Ca {
             key_identifier_method: KeyIdMethod::Sha256,
         };
         Ok(params.signed_by(&self.issuer)?.der().to_vec())
-    }
-}
-
-/// An Ed25519 public key from a CSR, as rcgen's subject key.
-struct Ed25519Public([u8; 32]);
-
-impl PublicKeyData for Ed25519Public {
-    fn der_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn algorithm(&self) -> &'static SignatureAlgorithm {
-        &PKCS_ED25519
     }
 }
 
@@ -322,15 +312,14 @@ fn unhex(s: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::didcomm::signing::WalletKey as _;
     use ed25519_dalek::SigningKey;
 
     #[test]
     fn issues_a_participant_leaf_with_its_policy_and_revokes_it() {
         let dir = tempfile::tempdir().unwrap();
         let ca = Ca::load_or_create(dir.path(), None, "http://localhost/crl".into()).unwrap();
-        let key = SigningKey::generate(&mut rand_core::OsRng)
-            .verifying_key()
-            .to_bytes();
+        let key = SigningKey::generate(&mut rand_core::OsRng).public();
         let issued = ca
             .issue(
                 &key,
@@ -346,7 +335,7 @@ mod tests {
         );
         let leaf = x509::leaf_info(&ders[0]).unwrap();
         assert_eq!(leaf.serial, issued.serial);
-        assert_eq!(leaf.ed25519_key, key);
+        assert_eq!(leaf.key, key);
         assert_eq!(leaf.emails, vec!["b@example.com"]);
         assert_eq!(leaf.policies, vec![policy::EMAIL_CODE]);
         assert!(leaf.ekus.contains(&x509::EKU_DOCUMENT_SIGNING.to_string()));
