@@ -37,8 +37,9 @@ two years after the identity was last proofed.
 
 ## Run it
 
-The DIDComm side is built on the `owt-agent` crate, which Cargo takes from a checkout of Open Wallet
-Tauri next to this one (`../Open_Wallet_Tauri`).
+The DIDComm side is built on the `owt-agent` crate, which Cargo fetches from
+[Open Wallet Tauri](https://github.com/Cognitive-Proof/didcomm-tauri-wallet). That repository is private, so git
+must be signed in to a GitHub account that can read it.
 
 ```bash
 cd web && npm install && npm run build && cd ..
@@ -66,7 +67,7 @@ proxied to 4011).
 ### With Docker
 
 ```bash
-docker build -t ca-example-cawg --build-context owt=../Open_Wallet_Tauri .
+GH_TOKEN=$(gh auth token) docker build -t ca-example-cawg --secret id=GH_TOKEN .
 ```
 
 ```bash
