@@ -1,6 +1,5 @@
-//! The CA's side of DIDComm: invitations, connections, Trust Ping 2.0,
-//! Discover Features 2.0, and delivery of enrollment messages to the
-//! connection's handler (adapted from did-com-o-tron's agent).
+//! The CA's side of DIDComm: an invitation for each enrollment, and delivery
+//! of enrollment messages to its handler.
 //!
 //! Each invitation gets a fresh pairwise did:peer:2. A wallet accepts by
 //! sending its first authcrypt message to that DID, which fixes the
@@ -8,31 +7,31 @@
 //! Enrollment messages go to the connection's inbox; the handler answers
 //! on the wallet's WebSocket, since issuing can wait on the person
 //! confirming the key on the CA's site.
+//!
+//! The framework (`owt_agent`) does the DIDs, connections and transports,
+//! Trust Ping 2.0 and Discover Features 2.0.
 
 use std::{
     collections::HashMap,
-    sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
 };
 
-use anyhow::{anyhow, bail, Result};
-use didcomm::Message;
+use anyhow::{anyhow, Result};
+use async_trait::async_trait;
+use owt_agent::{
+    protocols::{problem_report, PROBLEM_REPORT, REPORT_PROBLEM_PROTOCOL},
+    AgentConfig, AgentEvent, Hooks, Invitation, Outcome, PeerMethod, Protocol,
+};
+use owt_didcomm::{
+    did::web::{did_web_of, WebDid},
+    Message, PublicKey,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
-    didcomm::{
-        envelope,
-        keys::KeyPair,
-        oob::{Invitation, INVITATION_TYPE},
-        peer,
-        resolver::{Resolver, SecretStore},
-        web::WebDid,
-    },
-    protocol::{
-        self, DISCOVER_DISCLOSE, DISCOVER_QUERIES, PIURI, PROBLEM_REPORT, TRUST_PING,
-        TRUST_PING_RESPONSE,
-    },
+    didcomm::keys::KeyPair,
+    protocol::{self, PIURI},
 };
 
 /// A message for a connection's handler, with its authenticated sender.
@@ -42,263 +41,184 @@ pub struct Inbound {
     pub from: String,
 }
 
-/// How a packed message arrived, and so where a reply goes.
-pub enum Transport {
-    Http,
-    WebSocket(mpsc::UnboundedSender<String>),
-}
-
-struct Connection {
-    their_did: Option<String>,
-    outbound: Option<mpsc::UnboundedSender<String>>,
-    inbox: mpsc::UnboundedSender<Inbound>,
-}
-
 /// A new connection's handle for its handler.
 pub struct Pending {
     pub invitation: Invitation,
-    pub url: String,
-    pub our_did: String,
     pub inbox: mpsc::UnboundedReceiver<Inbound>,
 }
 
+struct Enrollment {
+    our_did: String,
+    /// The framework's connection, once a wallet took the invitation.
+    connection: Option<String>,
+    inbox: mpsc::UnboundedSender<Inbound>,
+}
+
+/// The enrollments under way, by invitation id.
+#[derive(Default)]
+struct Enrollments(Mutex<HashMap<String, Enrollment>>);
+
+impl Hooks for Enrollments {
+    fn event(&self, event: &AgentEvent) {
+        if let AgentEvent::ConnectionCreated { connection } = event {
+            let mut enrollments = self.0.lock().unwrap();
+            if let Some(e) = enrollments
+                .values_mut()
+                .find(|e| e.our_did == connection.our_did)
+            {
+                e.connection = Some(connection.id.clone());
+            }
+        }
+    }
+}
+
+/// CAWG Certificate Enrollment 1.0: messages go to the enrollment's
+/// handler. So do problem reports, which may be about it.
+struct EnrollProtocol(Arc<Enrollments>);
+
+#[async_trait]
+impl Protocol for EnrollProtocol {
+    fn protocols(&self) -> &[&str] {
+        &[PIURI, REPORT_PROBLEM_PROTOCOL]
+    }
+
+    fn disclosed(&self) -> &[&str] {
+        &[PIURI]
+    }
+
+    async fn handle(
+        &self,
+        _: &owt_agent::Agent,
+        inbound: &owt_agent::Inbound,
+    ) -> owt_agent::Result<Outcome> {
+        let message = &inbound.message;
+        let delivered = {
+            let enrollments = self.0 .0.lock().unwrap();
+            enrollments
+                .values()
+                .find(|e| e.connection.as_ref() == Some(&inbound.connection_id))
+                .is_some_and(|e| {
+                    let from = message.from.clone().unwrap_or_default();
+                    let message = message.clone();
+                    e.inbox.send(Inbound { message, from }).is_ok()
+                })
+        };
+        if delivered || message.type_ == PROBLEM_REPORT {
+            return Ok(Outcome::Done);
+        }
+        Ok(Outcome::Reply(Box::new(problem_report(
+            message,
+            protocol::problem::EXPIRED,
+            "this enrollment has ended; start a new one",
+        ))))
+    }
+}
+
 pub struct Agent {
-    origin: String,
-    web: WebDid,
-    resolver: Resolver,
-    secrets: SecretStore,
-    /// Keyed by our pairwise DID.
-    connections: Mutex<HashMap<String, Connection>>,
+    didcomm: owt_agent::Agent,
+    did: String,
+    did_json: Value,
+    enrollments: Arc<Enrollments>,
 }
 
 impl Agent {
-    pub fn new(origin: &str, service_keys: KeyPair, ca_service: Value) -> Self {
-        let origin = origin.trim_end_matches('/').to_string();
-        let web = WebDid::new(&origin, service_keys, endpoints_for(&origin), ca_service);
-        let resolver = Resolver::default();
-        let secrets = SecretStore::default();
-        resolver.register(web.doc());
-        secrets.insert(web.keys.secrets(&web.x25519_kid(), &web.ed25519_kid()));
-        Self {
-            origin,
-            web,
-            resolver,
-            secrets,
-            connections: Mutex::default(),
+    /// `service_keys` are the CA's did:web keys, and `ca_service` the
+    /// `serviceEndpoint` of its `CawgCertificateAuthority` service, which
+    /// names the roots it issues under.
+    pub fn new(origin: &str, service_keys: &KeyPair, ca_service: Value) -> Result<Self> {
+        let origin = origin.trim_end_matches('/');
+        let enrollments = Arc::new(Enrollments::default());
+        let config = AgentConfig {
+            hooks: enrollments.clone(),
+            // For wallets that don't resolve did:peer:4
+            peer_method: PeerMethod::Peer2,
+            invitation_base_url: format!("{origin}/oob"),
+            ..AgentConfig::service(&format!("{origin}/didcomm"))
+        };
+        let web = WebDid {
+            did: did_web_of(origin),
+            authentication: PublicKey::Ed25519(service_keys.ed25519.verifying_key().to_bytes()),
+            key_agreement: PublicKey::X25519(
+                x25519_dalek::PublicKey::from(&service_keys.x25519).to_bytes(),
+            ),
+            endpoints: config
+                .endpoint
+                .iter()
+                .chain(&config.websocket_endpoint)
+                .cloned()
+                .collect(),
+        };
+        let mut did_json = web.document();
+        if let Some(services) = did_json["service"].as_array_mut() {
+            services.push(json!({
+                "id": format!("{}#cawg-ca", web.did),
+                "type": "CawgCertificateAuthority",
+                "serviceEndpoint": ca_service,
+            }));
         }
+        let didcomm = owt_agent::Agent::new(config)?;
+        didcomm.register(Arc::new(EnrollProtocol(enrollments.clone())));
+        Ok(Self {
+            didcomm,
+            did: web.did,
+            did_json,
+            enrollments,
+        })
     }
 
-    pub fn web_did(&self) -> &WebDid {
-        &self.web
+    /// The CA's did:web.
+    pub fn did(&self) -> &str {
+        &self.did
+    }
+
+    /// The document to publish at `<origin>/.well-known/did.json`.
+    pub fn did_json(&self) -> &Value {
+        &self.did_json
+    }
+
+    /// The endpoints wallets send to, for `<origin>/didcomm`.
+    pub fn router(&self) -> axum::Router {
+        self.didcomm.router()
     }
 
     /// Creates an OOB 2.0 invitation from a fresh did:peer:2. Its URL is
     /// `<origin>/oob?_oob=…`. The caller runs the connection from the
     /// returned inbox and calls [`Agent::close`] when done.
-    pub fn invite(&self, goal: &str) -> Pending {
-        let keys = KeyPair::generate();
-        let our_did = peer::create(&keys, &endpoints_for(&self.origin));
-        let (x_kid, ed_kid) = peer::kids(&our_did);
-        self.secrets.insert(keys.secrets(&x_kid, &ed_kid));
-        let invitation = Invitation {
-            type_: INVITATION_TYPE.into(),
-            id: new_id(),
-            from: our_did.clone(),
-            body: json!({ "goal_code": protocol::GOAL_ENROLL, "goal": goal, "accept": ["didcomm/v2"] }),
-        };
-        let url = invitation.to_url(&format!("{}/oob", self.origin));
-        let (inbox, inbox_rx) = mpsc::unbounded_channel();
-        self.connections.lock().unwrap().insert(
-            our_did.clone(),
-            Connection {
-                their_did: None,
-                outbound: None,
-                inbox,
+    pub async fn invite(&self, goal: &str) -> Result<Pending> {
+        let invitation = self
+            .didcomm
+            .create_invitation(Some(goal), Some(protocol::GOAL_ENROLL), false)
+            .await?;
+        let (tx, inbox) = mpsc::unbounded_channel();
+        self.enrollments.0.lock().unwrap().insert(
+            invitation.id.clone(),
+            Enrollment {
+                our_did: invitation.did.clone(),
+                connection: None,
+                inbox: tx,
             },
         );
-        Pending {
-            invitation,
-            url,
-            our_did,
-            inbox: inbox_rx,
+        Ok(Pending { invitation, inbox })
+    }
+
+    /// Forgets an invitation, its connection and its keys.
+    pub async fn close(&self, invitation_id: &str) {
+        self.enrollments.0.lock().unwrap().remove(invitation_id);
+        if let Err(e) = self.didcomm.end_invitation(invitation_id).await {
+            tracing::warn!(invitation_id, "could not forget an invitation: {e}");
         }
     }
 
-    /// Forgets a connection and its keys.
-    pub fn close(&self, our_did: &str) {
-        self.connections.lock().unwrap().remove(our_did);
-        self.secrets.remove_did(our_did);
-    }
-
-    /// Handles one inbound packed message. Returns a packed reply when it
-    /// should go back in the HTTP response (`return_route: all`).
-    pub async fn receive(&self, packed: &str, transport: Transport) -> Result<Option<String>> {
-        let received = envelope::unpack(packed, &self.resolver, &self.secrets).await?;
-        let (msg, from, our_did) = (received.message, received.from, received.to);
-
-        let inbox = {
-            let mut connections = self.connections.lock().unwrap();
-            let conn = connections
-                .get_mut(&our_did)
-                .ok_or_else(|| anyhow!("no connection for {our_did}"))?;
-            match &conn.their_did {
-                None => conn.their_did = Some(from.clone()),
-                Some(their) if *their != from => {
-                    bail!("message from {from}, but this invitation was used by {their}")
-                }
-                Some(_) => {}
-            }
-            if let Transport::WebSocket(tx) = &transport {
-                conn.outbound = Some(tx.clone());
-            }
-            conn.inbox.clone()
+    /// Sends `msg` to the wallet that took the invitation, over its
+    /// WebSocket, filling in `from` and `to`.
+    pub async fn send_on(&self, invitation_id: &str, msg: Message) -> Result<()> {
+        let connection = {
+            let enrollments = self.enrollments.0.lock().unwrap();
+            enrollments
+                .get(invitation_id)
+                .and_then(|e| e.connection.clone())
         };
-
-        let reply = match msg.type_.as_str() {
-            TRUST_PING => {
-                (msg.body.get("response_requested") != Some(&Value::Bool(false))).then(|| {
-                    Message::build(new_id(), TRUST_PING_RESPONSE.into(), json!({}))
-                        .thid(msg.id.clone())
-                })
-            }
-            TRUST_PING_RESPONSE => None,
-            DISCOVER_QUERIES => Some(disclose(&msg)),
-            t if t == PROBLEM_REPORT || protocol::is_enroll(t) => {
-                if inbox
-                    .send(Inbound {
-                        message: msg.clone(),
-                        from: from.clone(),
-                    })
-                    .is_err()
-                {
-                    Some(problem_report(
-                        &msg,
-                        protocol::problem::EXPIRED,
-                        "this enrollment has ended; start a new one",
-                    ))
-                } else {
-                    None
-                }
-            }
-            other => Some(problem_report(
-                &msg,
-                "e.p.msg.unsupported",
-                &format!("message type {other} is not supported"),
-            )),
-        };
-        let Some(reply) = reply else { return Ok(None) };
-        let reply = reply
-            .from(our_did.clone())
-            .to(from.clone())
-            .created_time(now())
-            .finalize();
-        let packed = envelope::pack(&reply, &from, &our_did, &self.resolver, &self.secrets).await?;
-        match transport {
-            Transport::WebSocket(tx) => {
-                tx.send(packed).map_err(|_| anyhow!("WebSocket closed"))?;
-                Ok(None)
-            }
-            Transport::Http if return_route_all(&msg) => Ok(Some(packed)),
-            Transport::Http => {
-                if !self.push(&our_did, packed) {
-                    tracing::warn!("reply to {from} dropped: no return route or WebSocket");
-                }
-                Ok(None)
-            }
-        }
+        let connection = connection.ok_or_else(|| anyhow!("the wallet has not connected"))?;
+        Ok(self.didcomm.send(&connection, msg).await?)
     }
-
-    /// Sends `msg` on the connection `our_did` over the wallet's WebSocket,
-    /// filling in `from`, `to` and `created_time`.
-    pub async fn send_on(&self, our_did: &str, mut msg: Message) -> Result<()> {
-        let their = self
-            .connections
-            .lock()
-            .unwrap()
-            .get(our_did)
-            .and_then(|c| c.their_did.clone())
-            .ok_or_else(|| anyhow!("the wallet has not connected"))?;
-        msg.from = Some(our_did.to_string());
-        msg.to = Some(vec![their.clone()]);
-        msg.created_time = Some(now());
-        let packed = envelope::pack(&msg, &their, our_did, &self.resolver, &self.secrets).await?;
-        if !self.push(our_did, packed) {
-            bail!("the wallet has no open WebSocket");
-        }
-        Ok(())
-    }
-
-    fn push(&self, our_did: &str, packed: String) -> bool {
-        let connections = self.connections.lock().unwrap();
-        connections
-            .get(our_did)
-            .and_then(|c| c.outbound.as_ref())
-            .is_some_and(|tx| tx.send(packed).is_ok())
-    }
-}
-
-/// Discover Features 2.0: disclose this protocol when a query matches it.
-fn disclose(msg: &Message) -> didcomm::MessageBuilder {
-    let matches = msg.body["queries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|q| {
-            q["feature-type"] == "protocol"
-                && q["match"].as_str().is_some_and(|m| {
-                    m == "*"
-                        || m == PIURI
-                        || m.strip_suffix('*').is_some_and(|p| PIURI.starts_with(p))
-                })
-        });
-    let disclosures = if matches {
-        vec![json!({ "feature-type": "protocol", "id": PIURI, "roles": ["ca"] })]
-    } else {
-        vec![]
-    };
-    Message::build(
-        new_id(),
-        DISCOVER_DISCLOSE.into(),
-        json!({ "disclosures": disclosures }),
-    )
-    .thid(msg.id.clone())
-}
-
-/// HTTP and WebSocket endpoints on `origin`.
-pub fn endpoints_for(origin: &str) -> Vec<String> {
-    let ws = if let Some(rest) = origin.strip_prefix("https://") {
-        format!("wss://{rest}/didcomm/ws")
-    } else if let Some(rest) = origin.strip_prefix("http://") {
-        format!("ws://{rest}/didcomm/ws")
-    } else {
-        format!("{origin}/didcomm/ws")
-    };
-    vec![format!("{origin}/didcomm"), ws]
-}
-
-fn return_route_all(msg: &Message) -> bool {
-    msg.extra_headers
-        .get("return_route")
-        .and_then(Value::as_str)
-        == Some("all")
-}
-
-pub fn problem_report(msg: &Message, code: &str, comment: &str) -> didcomm::MessageBuilder {
-    Message::build(
-        new_id(),
-        PROBLEM_REPORT.into(),
-        json!({ "code": code, "comment": comment }),
-    )
-    .pthid(msg.thid.clone().unwrap_or_else(|| msg.id.clone()))
-}
-
-pub fn new_id() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or_default()
 }

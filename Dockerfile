@@ -1,6 +1,6 @@
 # The example CAWG CA: the web front end and the Rust server in one image.
 #
-#   docker build -t ca-example-cawg .
+#   docker build -t ca-example-cawg --build-context owt=../Open_Wallet_Tauri .
 #   docker run -p 8080:8080 -v ca-data:/data ca-example-cawg
 #
 # Configure with the env vars in the README (PUBLIC_ORIGIN, CA_CERT/CA_KEY,
@@ -15,6 +15,10 @@ COPY web/ ./
 RUN npm run build
 
 FROM rust:1-bookworm AS server
+# The DIDComm framework, at ../Open_Wallet_Tauri as Cargo.toml has it
+COPY --from=owt Cargo.toml /Open_Wallet_Tauri/
+COPY --from=owt crates/owt-didcomm /Open_Wallet_Tauri/crates/owt-didcomm
+COPY --from=owt crates/owt-agent /Open_Wallet_Tauri/crates/owt-agent
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
