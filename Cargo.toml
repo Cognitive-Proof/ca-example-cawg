@@ -26,7 +26,7 @@ base64 = "0.22"
 bs58 = "0.5"
 ed25519-dalek = { version = "2", features = ["pkcs8", "pem", "rand_core"] }
 futures-util = "0.3"
-# The DIDComm v2 framework, from Open Wallet Tauri (a private repository)
+# The DIDComm v2 framework, from Open Wallet Tauri
 owt-agent = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
 owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }

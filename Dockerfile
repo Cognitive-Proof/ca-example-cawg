@@ -1,11 +1,7 @@
-# syntax=docker/dockerfile:1
 # The example CAWG CA: the web front end and the Rust server in one image.
 #
-#   GH_TOKEN=$(gh auth token) docker build -t ca-example-cawg --secret id=GH_TOKEN .
+#   docker build -t ca-example-cawg .
 #   docker run -p 8080:8080 -v ca-data:/data ca-example-cawg
-#
-# The token is for the private repository of the DIDComm crates. It is used
-# only while fetching them, and is not kept in the image.
 #
 # Configure with the env vars in the README (PUBLIC_ORIGIN, CA_CERT/CA_KEY,
 # RESEND_API_KEY, EMAIL_FROM). State and the CA's keys live in /data: mount a
@@ -20,14 +16,9 @@ RUN npm run build
 
 FROM rust:1-bookworm AS server
 WORKDIR /src
-COPY .cargo ./.cargo
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN --mount=type=secret,id=GH_TOKEN,env=GH_TOKEN \
-    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.https://github.com.helper \
-    GIT_CONFIG_VALUE_0='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' \
-    cargo fetch --locked
-RUN cargo build --release --locked --offline --bin ca-example-cawg --bin enroll-wallet
+RUN cargo build --release --locked --bin ca-example-cawg --bin enroll-wallet
 
 FROM debian:bookworm-slim
 RUN apt-get update \
