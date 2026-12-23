@@ -5,29 +5,20 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{anyhow, Result};
 use axum::{
-    extract::{
-        ws::{Message as WsMessage, WebSocket, WebSocketUpgrade},
-        Path, State,
-    },
+    extract::{Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     ca::{policy, Ca},
-    didcomm::{
-        agent::{Agent, Transport},
-        envelope::MEDIA_TYPE_ENCRYPTED,
-        keys::KeyPair,
-    },
+    didcomm::{agent::Agent, keys::KeyPair},
     enroll::{self, InvitationView, Service},
     mail::Resend,
     protocol::PIURI,
@@ -63,17 +54,17 @@ pub fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
     let store = Store::open(&config.data_dir)?;
     let agent = Arc::new(Agent::new(
         &origin,
-        service_keys(&config.data_dir)?,
+        &service_keys(&config.data_dir)?,
         Service::ca_service(&[ca.root_fingerprint()], &origin),
-    ));
+    )?);
     let service = Service::new(agent, ca, store, &origin, config.resend.clone());
 
     let index = config.web_dist.join("index.html");
     let router = Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/.well-known/did.json", get(did_json))
-        .route("/didcomm", post(didcomm_http))
-        .route("/didcomm/ws", get(didcomm_ws))
+        // POST, and a WebSocket at /didcomm/ws
+        .nest_service("/didcomm", service.agent.router())
         .route("/ca.pem", get(root_pem))
         .route("/crl", get(crl))
         .route("/api/ca", get(ca_info))
@@ -132,7 +123,7 @@ fn service_keys(dir: &std::path::Path) -> Result<KeyPair> {
 // ---- Public CA files ----
 
 async fn did_json(State(svc): State<AppState>) -> Json<Value> {
-    Json(svc.agent.web_did().did_json())
+    Json(svc.agent.did_json().clone())
 }
 
 async fn root_pem(State(svc): State<AppState>) -> Response {
@@ -158,7 +149,7 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
         )
     });
     Json(json!({
-        "did": svc.agent.web_did().did,
+        "did": svc.agent.did(),
         "origin": svc.origin,
         "protocol": PIURI,
         "root_fingerprint": svc.ca.root_fingerprint(),
@@ -253,7 +244,7 @@ async fn enrollment_invitation(
     State(svc): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    Ok(Json(invitation_view(svc.invite_enrollment(&id)?)))
+    Ok(Json(invitation_view(svc.invite_enrollment(&id).await?)))
 }
 
 #[derive(Deserialize)]
@@ -284,8 +275,8 @@ async fn revoke_enrollment(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn public_invitation(State(svc): State<AppState>) -> Json<Value> {
-    Json(invitation_view(svc.invite_public()))
+async fn public_invitation(State(svc): State<AppState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(invitation_view(svc.invite_public().await?)))
 }
 
 fn invitation_view(view: InvitationView) -> Value {
@@ -363,58 +354,6 @@ async fn outbox(State(svc): State<AppState>) -> Result<Json<Value>, ApiError> {
     });
     list.reverse();
     Ok(Json(json!(list)))
-}
-
-// ---- DIDComm ----
-
-/// `POST /didcomm`: inbound DIDComm v2 (authcrypt). A reply comes back in
-/// the response body when the message asks for `return_route: all`.
-async fn didcomm_http(State(svc): State<AppState>, body: String) -> Response {
-    match svc.agent.receive(&body, Transport::Http).await {
-        Ok(Some(reply)) => ([(header::CONTENT_TYPE, MEDIA_TYPE_ENCRYPTED)], reply).into_response(),
-        Ok(None) => StatusCode::ACCEPTED.into_response(),
-        Err(e) => {
-            tracing::warn!("DIDComm message refused: {e:#}");
-            ApiError::bad_request(format!("DIDComm message refused: {e:#}")).into_response()
-        }
-    }
-}
-
-/// `GET /didcomm/ws`: DIDComm v2 over a WebSocket. Replies, and the CA's
-/// later messages (status, issue), go back on the socket.
-async fn didcomm_ws(State(svc): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    let agent = svc.agent.clone();
-    ws.max_message_size(1 << 20)
-        .on_upgrade(move |socket| ws_session(agent, socket))
-}
-
-async fn ws_session(agent: Arc<Agent>, socket: WebSocket) {
-    use futures_util::SinkExt;
-    let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let writer = tokio::spawn(async move {
-        while let Some(packed) = rx.recv().await {
-            if sink.send(WsMessage::Text(packed.into())).await.is_err() {
-                break;
-            }
-        }
-    });
-    while let Some(Ok(frame)) = stream.next().await {
-        let text = match frame {
-            WsMessage::Text(t) => t.to_string(),
-            WsMessage::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-            WsMessage::Close(_) => break,
-            _ => continue,
-        };
-        if let Err(e) = agent.receive(&text, Transport::WebSocket(tx.clone())).await {
-            // Usually an invitation that was used, expired or closed: its
-            // keys are gone, so there is no one to answer. Closing the
-            // socket tells the wallet at once.
-            tracing::warn!("DIDComm message refused on WebSocket, closing it: {e:#}");
-            break;
-        }
-    }
-    writer.abort();
 }
 
 // ---- Errors ----

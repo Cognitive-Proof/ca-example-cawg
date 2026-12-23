@@ -37,6 +37,9 @@ two years after the identity was last proofed.
 
 ## Run it
 
+The DIDComm side is built on the `owt-agent` crate, which Cargo fetches from
+[Open Wallet Tauri](https://github.com/Cognitive-Proof/didcomm-tauri-wallet).
+
 ```bash
 cd web && npm install && npm run build && cd ..
 cargo run
@@ -111,7 +114,7 @@ Each invitation works for one wallet: get a new one for each command.
 
 | Path | |
 |---|---|
-| `src/didcomm/` | DIDComm v2 (on the `didcomm` crate): did:peer:2 and did:peer:4, did:web, Out-of-Band 2.0, authcrypt only, and `did:key` message proofs in attachments. Adapted from did-com-o-tron's agent. |
+| `src/didcomm/` | The DIDComm v2 agent, on Open Wallet Tauri's `owt-agent` (envelopes, DIDs, Out-of-Band 2.0, transports): an invitation per enrollment, the CA's `did:web` document, and `did:key` message proofs in attachments. |
 | `src/enroll.rs` | The CA's side: one task per invitation runs `request` → `challenge` → `response` → (`status`) → `issue` → `ack`, or `revoke`. Also the web enrollment. |
 | `src/wallet.rs` | The applicant's side, used by `enroll-wallet` and the tests: CSR, proofs, chain checks. |
 | `src/ca.rs`, `src/x509.rs` | Root, leaf issuance, certificate policies and the CRL (rcgen); CSR, leaf and chain checks (x509-parser). |

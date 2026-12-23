@@ -24,8 +24,7 @@ use ca_example_cawg::{
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,didcomm=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let port: u16 = std::env::var("PORT")
@@ -56,7 +55,7 @@ async fn main() -> anyhow::Result<()> {
     let (router, service) = build(&config)?;
     tracing::info!(
         "CA {} at {origin}, root {}",
-        service.agent.web_did().did,
+        service.agent.did(),
         service.ca.root_fingerprint()
     );
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
