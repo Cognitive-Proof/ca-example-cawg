@@ -13,9 +13,10 @@
 //!   goes to the outbox at /outbox
 //! - `EMAIL_FROM`: the sender for Resend, on a domain verified there
 
-use std::path::PathBuf;
+use std::{future::IntoFuture as _, path::PathBuf, sync::Arc, time::Duration};
 
 use ca_example_cawg::{
+    enroll::Service,
     http::{build, Config},
     mail::Resend,
 };
@@ -24,8 +25,7 @@ use ca_example_cawg::{
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,didcomm=warn".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
     let port: u16 = std::env::var("PORT")
@@ -53,13 +53,55 @@ async fn main() -> anyhow::Result<()> {
         Some(r) => tracing::info!("email through Resend, from {}", r.from),
         None => tracing::info!("no RESEND_API_KEY: email only goes to /outbox"),
     }
-    let (router, service) = build(&config)?;
+    let (router, service) = build(&config).await?;
     tracing::info!(
         "CA {} at {origin}, root {}",
-        service.agent.web_did().did,
+        service.agent.did(),
         service.ca.root_fingerprint()
     );
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-    axum::serve(listener, router).await?;
+    let serve =
+        axum::serve(listener, router).with_graceful_shutdown(when_exchanges_end(service.clone()));
+    tokio::select! {
+        served = serve.into_future() => served?,
+        () = stop_overdue() => tracing::warn!("stopped with requests or exchanges unfinished"),
+    }
     Ok(())
+}
+
+/// How long a stop may take. Cloud Run kills the CA 10 seconds after asking
+/// it to stop.
+const STOP_WAIT: Duration = Duration::from_secs(8);
+
+/// Waits until the CA is asked to stop, and then for what wallets have sent
+/// to be recorded: a renewal's `ack` revokes the old certificate.
+async fn when_exchanges_end(service: Arc<Service>) {
+    asked_to_stop().await;
+    tracing::info!("stopping");
+    while service.agent.busy() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn stop_overdue() {
+    asked_to_stop().await;
+    tokio::time::sleep(STOP_WAIT).await;
+}
+
+/// SIGTERM or Ctrl-C.
+async fn asked_to_stop() {
+    let interrupt = async {
+        tokio::signal::ctrl_c().await.expect("listen for Ctrl-C");
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate()).expect("listen for SIGTERM");
+        tokio::select! {
+            _ = terminate.recv() => {}
+            () = interrupt => {}
+        }
+    }
+    #[cfg(not(unix))]
+    interrupt.await;
 }

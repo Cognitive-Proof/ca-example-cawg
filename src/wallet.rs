@@ -5,9 +5,10 @@
 use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use didcomm::{Attachment, AttachmentData, Message};
+use owt_agent::protocols::problem_report;
+use owt_didcomm::{Attachment, Message};
 use rcgen::{CertificateParams, DistinguishedName, DnType, PublicKeyData, SignatureAlgorithm};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use crate::{
     didcomm::{
@@ -110,13 +111,9 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
     if let Some((serial, _)) = req.renews {
         body["renews"] = json!(serial);
     }
-    let mut request = ws.message(REQUEST, body, None);
-    request.attachments = Some(vec![Attachment::base64(
-        STANDARD.encode(csr_der(req.key, req.identifier)?),
-    )
-    .id("csr".into())
-    .media_type(protocol::CSR_MEDIA_TYPE.into())
-    .finalize()]);
+    let csr = Attachment::base64("csr", &csr_der(req.key, req.identifier)?)
+        .media_type(protocol::CSR_MEDIA_TYPE);
+    let request = ws.message(REQUEST, body, None).attach(csr);
     let thid = request.id.clone();
     ws.send(request, &[]).await?;
     prompt.note("sent the request");
@@ -203,16 +200,8 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
                 });
             }
             Err(e) => {
-                let report = Message::build(
-                    crate::didcomm::agent::new_id(),
-                    PROBLEM_REPORT.into(),
-                    json!({ "code": problem::CHAIN_MISMATCH, "comment": format!("{e:#}") }),
-                )
-                .pthid(thid.clone())
-                .from(client.did().to_string())
-                .to(ws.inviter().did.clone())
-                .finalize();
-                ws.send(report, &[]).await?;
+                let report = problem_report(&issue, problem::CHAIN_MISMATCH, &format!("{e:#}"));
+                ws.send(ws.address(report), &[]).await?;
                 return Err(e.context("the issued certificate was refused"));
             }
         }
@@ -295,20 +284,10 @@ fn problem_of(msg: &Message) -> Problem {
 }
 
 fn attachment_text(msg: &Message, id: &str) -> Option<String> {
-    let a = msg
-        .attachments
-        .iter()
-        .flatten()
-        .find(|a| a.id.as_deref() == Some(id))?;
-    match &a.data {
-        AttachmentData::Base64 { value } => {
-            String::from_utf8(STANDARD.decode(&value.base64).ok()?).ok()
-        }
-        AttachmentData::Json { value } => match &value.json {
-            Value::String(s) => Some(s.clone()),
-            _ => None,
-        },
-        _ => None,
+    let data = &msg.attachment(id)?.data;
+    match data["base64"].as_str() {
+        Some(base64) => String::from_utf8(STANDARD.decode(base64).ok()?).ok(),
+        None => data["json"].as_str().map(str::to_string),
     }
 }
 

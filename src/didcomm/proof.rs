@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
-use didcomm::{Attachment, AttachmentData, JsonAttachmentData, Message};
+use owt_didcomm::{Attachment, Message};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -48,21 +48,9 @@ pub fn attach<K: WalletKey + ?Sized>(msg: &mut Message, proofs: &[(&str, &K)]) -
         let kid = keys::did_key_kid(&public.did_key())?;
         let header = B64URL.encode(json!({ "alg": public.alg(), "kid": kid }).to_string());
         let signature = B64URL.encode(key.sign_jws(format!("{header}.{payload}").as_bytes()));
-        let attachment = Attachment {
-            id: Some(id.to_string()),
-            media_type: Some("application/json".into()),
-            data: AttachmentData::Json {
-                value: JsonAttachmentData {
-                    json: statement.clone(),
-                    jws: Some(format!("{header}..{signature}")),
-                },
-            },
-            description: Some("did:key signature over this message".into()),
-            filename: None,
-            format: None,
-            lastmod_time: None,
-            byte_count: None,
-        };
+        let mut attachment = Attachment::json(*id, statement.clone());
+        attachment.data["jws"] = json!(format!("{header}..{signature}"));
+        attachment.description = Some("did:key signature over this message".into());
         msg.attachments
             .get_or_insert_with(Vec::new)
             .push(attachment);
@@ -75,21 +63,13 @@ pub fn attach<K: WalletKey + ?Sized>(msg: &mut Message, proofs: &[(&str, &K)]) -
 /// method that signed it, `None` without that attachment, and an error for
 /// a proof that doesn't hold.
 pub fn verify(msg: &Message, from: &str, id: &str) -> Result<Option<String>> {
-    let Some(attachment) = msg
-        .attachments
-        .iter()
-        .flatten()
-        .find(|a| a.id.as_deref() == Some(id))
-    else {
+    let Some(attachment) = msg.attachment(id) else {
         return Ok(None);
     };
-    let AttachmentData::Json {
-        value: JsonAttachmentData {
-            json: claimed,
-            jws: Some(jws),
-        },
-    } = &attachment.data
-    else {
+    let (Some(claimed), Some(jws)) = (
+        attachment.data.get("json"),
+        attachment.data.get("jws").and_then(Value::as_str),
+    ) else {
         bail!("the {id} attachment needs `json` and `jws`");
     };
     if msg.from.as_deref() != Some(from) {
@@ -136,7 +116,7 @@ fn statement(msg: &Message) -> Result<Value> {
     let mut attachments = Map::new();
     for (n, a) in msg.attachments.iter().flatten().enumerate() {
         let id = a.id.clone().unwrap_or_else(|| format!("#{n}"));
-        attachments.insert(id, json!(digest(&serde_json::to_value(&a.data)?)?));
+        attachments.insert(id, json!(digest(&a.data)?));
     }
     Ok(json!({
         "type": STATEMENT_TYPE,
@@ -163,15 +143,13 @@ mod tests {
     const FROM: &str = "did:peer:2.Ez6LSwallet";
 
     fn signed(proofs: &[(&str, &SigningKey)]) -> Message {
-        let mut msg = Message::build(
-            "m1".into(),
-            "https://cawg.io/protocols/cawg-cert-enroll/1.0/response".into(),
+        let mut msg = Message::new(
+            "https://cawg.io/protocols/cawg-cert-enroll/1.0/response",
             json!({ "nonce": "abc" }),
         )
-        .thid("t1".into())
-        .from(FROM.into())
-        .to("did:peer:2.Ez6LSca".into())
-        .finalize();
+        .thid("t1");
+        msg.from = Some(FROM.into());
+        msg.to = Some(vec!["did:peer:2.Ez6LSca".into()]);
         attach(&mut msg, proofs).unwrap();
         msg
     }
@@ -184,9 +162,7 @@ mod tests {
         );
         let msg = signed(&[(PROOF, &new), (PRIOR_PROOF, &old)]);
         let round: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
-        let kid = |k: &SigningKey| {
-            keys::did_key_kid(&keys::did_key(&k.verifying_key().to_bytes())).unwrap()
-        };
+        let kid = |k: &SigningKey| keys::did_key_kid(&k.public().did_key()).unwrap();
         assert_eq!(verify(&round, FROM, PROOF).unwrap(), Some(kid(&new)));
         assert_eq!(verify(&round, FROM, PRIOR_PROOF).unwrap(), Some(kid(&old)));
     }
@@ -202,12 +178,10 @@ mod tests {
 
         // The header can't name another algorithm than the key's.
         let mut wrong_alg = msg.clone();
-        if let AttachmentData::Json { value } = &mut wrong_alg.attachments.as_mut().unwrap()[0].data
-        {
-            let signature = value.jws.as_ref().unwrap().split_once("..").unwrap().1;
-            let header = B64URL.encode(json!({ "alg": "EdDSA", "kid": kid }).to_string());
-            value.jws = Some(format!("{header}..{signature}"));
-        }
+        let jws = &mut wrong_alg.attachments.as_mut().unwrap()[0].data["jws"];
+        let signature = jws.as_str().unwrap().split_once("..").unwrap().1;
+        let header = B64URL.encode(json!({ "alg": "EdDSA", "kid": kid }).to_string());
+        *jws = json!(format!("{header}..{signature}"));
         assert!(verify(&wrong_alg, FROM, PROOF).is_err());
         msg.body["nonce"] = json!("abd");
         assert!(verify(&msg, FROM, PROOF).is_err());

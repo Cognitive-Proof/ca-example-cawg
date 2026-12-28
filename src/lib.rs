@@ -2,8 +2,8 @@
 //! v2, implementing CAWG Certificate Enrollment 1.0
 //! (docs/cawg-cert-enroll-1.0.md).
 //!
-//! - [`didcomm`]: the DIDComm v2 agent (did:peer:2/4, did:web, OOB 2.0,
-//!   authcrypt, did:key message proofs), adapted from did-com-o-tron
+//! - [`didcomm`]: the DIDComm v2 agent, on the `owt-agent` framework, and
+//!   did:key message proofs
 //! - [`ca`]: the root, leaf issuance for the `participant` and `agent`
 //!   profiles, certificate policies and the CRL
 //! - [`enroll`]: the CA's side of the protocol

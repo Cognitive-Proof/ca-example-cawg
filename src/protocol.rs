@@ -14,23 +14,13 @@ pub const ACK: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/ack";
 pub const REVOKE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke";
 pub const DECLINE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/decline";
 
-pub const PROBLEM_REPORT: &str = "https://didcomm.org/report-problem/2.0/problem-report";
-pub const TRUST_PING: &str = "https://didcomm.org/trust-ping/2.0/ping";
-pub const TRUST_PING_RESPONSE: &str = "https://didcomm.org/trust-ping/2.0/ping-response";
-pub const DISCOVER_QUERIES: &str = "https://didcomm.org/discover-features/2.0/queries";
-pub const DISCOVER_DISCLOSE: &str = "https://didcomm.org/discover-features/2.0/disclose";
+pub use owt_agent::protocols::{PROBLEM_REPORT, TRUST_PING_RESPONSE};
 
 /// Invitation goal code.
 pub const GOAL_ENROLL: &str = "cawg.cert-enroll";
 
 pub const CSR_MEDIA_TYPE: &str = "application/pkcs10";
 pub const CHAIN_MEDIA_TYPE: &str = "application/pem-certificate-chain";
-
-pub fn is_enroll(type_: &str) -> bool {
-    type_
-        .strip_prefix(PIURI)
-        .is_some_and(|rest| rest.starts_with('/'))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

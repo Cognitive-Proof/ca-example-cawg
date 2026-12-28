@@ -12,7 +12,8 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64URL},
     Engine as _,
 };
-use didcomm::{Attachment, Message};
+use owt_agent::protocols::problem_report;
+use owt_didcomm::{Attachment, Message};
 use rand::Rng as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -21,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::{
     ca::{self, policy, Ca, Subject},
     didcomm::{
-        agent::{new_id, problem_report, Agent, Inbound, Pending},
+        agent::{Agent, Inbound, Pending},
         proof::{self, PRIOR_PROOF, PROOF},
         signing::PublicKey,
         web,
@@ -39,9 +40,12 @@ use crate::{
 
 /// How long an invitation waits for a wallet.
 pub const INVITATION_TTL: i64 = 15 * 60;
-/// How long a challenge stays open (`email-code`: a day, to find the email).
-pub const CHALLENGE_TTL: i64 = 15 * 60;
+/// How long a code entered on the website lasts.
 pub const EMAIL_CODE_TTL: i64 = 24 * 60 * 60;
+/// How long a challenge stays open (`email-code`: longer, to find the email).
+/// The wallet waits on its WebSocket, which Cloud Run cuts after an hour.
+pub const CHALLENGE_TTL: i64 = 15 * 60;
+pub const WALLET_CODE_TTL: i64 = 55 * 60;
 /// How long the person has to confirm the fingerprint on the website.
 pub const CONFIRM_TTL: i64 = 15 * 60;
 pub const ACK_TTL: i64 = 5 * 60;
@@ -161,7 +165,7 @@ impl Service {
         if !valid_email(&email) {
             bail!("enter a valid email address");
         }
-        let id = new_id();
+        let id = uuid::Uuid::new_v4().to_string();
         let enrollment = Enrollment {
             id: id.clone(),
             email,
@@ -240,7 +244,7 @@ impl Service {
 
     /// A single-use invitation bound to a verified enrollment. A new one
     /// replaces the last.
-    pub fn invite_enrollment(self: &Arc<Self>, id: &str) -> Result<InvitationView> {
+    pub async fn invite_enrollment(self: &Arc<Self>, id: &str) -> Result<InvitationView> {
         let e = self
             .enrollment(id)
             .ok_or_else(|| anyhow!("no such enrollment"))?;
@@ -252,11 +256,16 @@ impl Service {
         }
         let pending = self
             .agent
-            .invite("Get a NotSSL CAWG certificate for your verified email");
+            .invite(
+                "Get a NotSSL CAWG certificate for your verified email",
+                now_secs() + INVITATION_TTL,
+                Some(id.to_string()),
+            )
+            .await?;
         let view = InvitationView {
-            url: pending.url.clone(),
+            url: pending.invitation.url.clone(),
             id: pending.invitation.id.clone(),
-            expires: now_secs() + INVITATION_TTL,
+            expires: pending.expires,
         };
         self.store.write(|s| {
             if let Some(e) = s.enrollments.get_mut(id) {
@@ -268,7 +277,7 @@ impl Service {
                 e.error = None;
             }
         })?;
-        self.spawn(pending, Binding::Enrollment(id.to_string()));
+        self.spawn(pending);
         Ok(view)
     }
 
@@ -292,15 +301,22 @@ impl Service {
     }
 
     /// A public invitation, for any wallet.
-    pub fn invite_public(self: &Arc<Self>) -> InvitationView {
-        let pending = self.agent.invite("Get or manage a NotSSL CAWG certificate");
+    pub async fn invite_public(self: &Arc<Self>) -> Result<InvitationView> {
+        let pending = self
+            .agent
+            .invite(
+                "Get or manage a NotSSL CAWG certificate",
+                now_secs() + INVITATION_TTL,
+                None,
+            )
+            .await?;
         let view = InvitationView {
-            url: pending.url.clone(),
+            url: pending.invitation.url.clone(),
             id: pending.invitation.id.clone(),
-            expires: now_secs() + INVITATION_TTL,
+            expires: pending.expires,
         };
-        self.spawn(pending, Binding::Public);
-        view
+        self.spawn(pending);
+        Ok(view)
     }
 
     /// Revokes a certificate. Returns false if it was already revoked.
@@ -406,15 +422,46 @@ impl Service {
 
     // ---- DIDComm connections ----
 
-    fn spawn(self: &Arc<Self>, pending: Pending, binding: Binding) {
+    /// Goes on from where the CA stopped: waits again for the wallets of open
+    /// invitations. An exchange with a wallet ended with its WebSocket, so an
+    /// enrollment in the middle of one needs a new invitation. Call it once,
+    /// before serving.
+    pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        let interrupted = |e: &Enrollment| e.serial.is_none() && e.fingerprint.is_some();
+        if self.store.read(|s| s.enrollments.values().any(interrupted)) {
+            self.store.write(|s| {
+                for e in s.enrollments.values_mut().filter(|e| interrupted(e)) {
+                    e.pending_key = None;
+                    e.fingerprint = None;
+                    e.confirmed = false;
+                    e.error.get_or_insert_with(|| {
+                        "the CA restarted before the certificate was issued".into()
+                    });
+                }
+            })?;
+        }
+        let open = self.agent.restore(now_secs()).await?;
+        if !open.is_empty() {
+            tracing::info!("waiting again for {} open invitations", open.len());
+        }
+        for pending in open {
+            self.spawn(pending);
+        }
+        Ok(())
+    }
+
+    fn spawn(self: &Arc<Self>, pending: Pending) {
         let svc = self.clone();
+        let binding = match pending.enrollment {
+            Some(id) => Binding::Enrollment(id),
+            None => Binding::Public,
+        };
         tokio::spawn(async move {
-            let our_did = pending.our_did.clone();
             let mut conn = Conn {
                 svc: svc.clone(),
-                our_did: our_did.clone(),
                 inbox: pending.inbox,
                 invitation_id: pending.invitation.id,
+                expires: pending.expires,
                 thid: None,
             };
             if let Err(stop) = conn.run(&binding).await {
@@ -422,7 +469,10 @@ impl Service {
                     Stop::Refuse(code, comment) => (Some(code), comment),
                     Stop::Quiet(comment) => (None, comment),
                 };
-                tracing::info!(our_did, "enrollment stopped: {comment}");
+                tracing::info!(
+                    invitation = conn.invitation_id,
+                    "enrollment stopped: {comment}"
+                );
                 if let Binding::Enrollment(id) = &binding {
                     let _ = svc.store.write(|s| {
                         if let Some(e) = s.enrollments.get_mut(id) {
@@ -433,26 +483,23 @@ impl Service {
                     });
                 }
                 if let (Some(code), Some(thid)) = (code, conn.thid.clone()) {
-                    let msg = Message::build(
-                        new_id(),
-                        PROBLEM_REPORT.into(),
-                        json!({ "code": code, "comment": comment }),
-                    )
-                    .pthid(thid)
-                    .finalize();
-                    let _ = svc.agent.send_on(&our_did, msg).await;
+                    let msg =
+                        Message::new(PROBLEM_REPORT, json!({ "code": code, "comment": comment }))
+                            .pthid(thid);
+                    let _ = svc.agent.send_on(&conn.invitation_id, msg).await;
                 }
             }
-            svc.agent.close(&our_did);
+            svc.agent.close(&conn.invitation_id).await;
         });
     }
 }
 
 struct Conn {
     svc: Arc<Service>,
-    our_did: String,
     inbox: mpsc::UnboundedReceiver<Inbound>,
     invitation_id: String,
+    /// When the invitation stops waiting for a wallet.
+    expires: i64,
     /// The exchange's thread, once known, for a final problem report.
     thid: Option<String>,
 }
@@ -470,7 +517,7 @@ struct Request {
 
 impl Conn {
     async fn run(&mut self, binding: &Binding) -> Result<(), Stop> {
-        let first = self.next(now_secs() + INVITATION_TTL).await?;
+        let first = self.next(self.expires).await?;
         match first.message.type_.as_str() {
             REQUEST => self.enroll(first, binding).await,
             REVOKE if matches!(binding, Binding::Public) => self.revoke(first).await,
@@ -497,7 +544,7 @@ impl Conn {
         // Challenge.
         let nonce = B64URL.encode(rand::random::<[u8; 32]>());
         let ttl = if req.method == Method::EmailCode {
-            EMAIL_CODE_TTL
+            WALLET_CODE_TTL
         } else {
             CHALLENGE_TTL
         };
@@ -513,16 +560,15 @@ impl Conn {
                 email,
                 "Your NotSSL enrollment code",
                 &format!(
-                    "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 24 hours. If it wasn't you, ignore this email."
+                    "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 55 minutes. If it wasn't you, ignore this email."
                 ),
             )
             .await?;
             body["sent_to"] = json!(email);
         }
-        let challenge = Message::build(new_id(), CHALLENGE.into(), body)
+        let challenge = Message::new(CHALLENGE, body)
             .thid(req.thid.clone())
-            .expires_time(deadline as u64)
-            .finalize();
+            .expires_time(deadline as u64);
         self.send(challenge).await?;
 
         // Response, and proofing.
@@ -559,8 +605,7 @@ impl Conn {
                             msg,
                             problem::WRONG_CODE,
                             &format!("that code isn't right; {left} tries left"),
-                        )
-                        .finalize();
+                        );
                         self.send(report).await?;
                         continue;
                     }
@@ -639,14 +684,15 @@ impl Conn {
                 e.error = None;
             }
         })?;
-        let issue = Message::build(
-            new_id(),
-            ISSUE.into(),
+        let issue = Message::new(
+            ISSUE,
             json!({ "serial": issued.serial, "not_after": rfc3339(issued.not_after), "assurance": policy_oid }),
         )
         .thid(req.thid.clone())
-        .attachment(Attachment::base64(STANDARD.encode(&issued.chain_pem)).id("chain".into()).media_type(protocol::CHAIN_MEDIA_TYPE.into()).finalize())
-        .finalize();
+        .attach(
+            Attachment::base64("chain", issued.chain_pem.as_bytes())
+                .media_type(protocol::CHAIN_MEDIA_TYPE),
+        );
         self.send(issue).await?;
 
         // Ack.
@@ -821,13 +867,8 @@ impl Conn {
                 e.confirmed = false;
             }
         })?;
-        let status = Message::build(
-            new_id(),
-            STATUS.into(),
-            json!({ "state": "pending", "fingerprint": fp }),
-        )
-        .thid(req.thid.clone())
-        .finalize();
+        let status = Message::new(STATUS, json!({ "state": "pending", "fingerprint": fp }))
+            .thid(req.thid.clone());
         self.send(status).await?;
         let deadline = now_secs() + CONFIRM_TTL;
         loop {
@@ -876,13 +917,8 @@ impl Conn {
         };
         check_proof(msg, &inbound.from, PROOF, &cert.key)?;
         self.svc.revoke(&serial, &reason)?;
-        let ack = Message::build(
-            new_id(),
-            ACK.into(),
-            json!({ "serial": serial, "status": "revoked" }),
-        )
-        .thid(msg.id.clone())
-        .finalize();
+        let ack = Message::new(ACK, json!({ "serial": serial, "status": "revoked" }))
+            .thid(msg.id.clone());
         self.send(ack).await
     }
 
@@ -902,7 +938,7 @@ impl Conn {
     async fn send(&self, msg: Message) -> Result<(), Stop> {
         self.svc
             .agent
-            .send_on(&self.our_did, msg)
+            .send_on(&self.invitation_id, msg)
             .await
             .map_err(|e| Stop::Quiet(format!("send: {e:#}")))
     }
@@ -927,15 +963,9 @@ fn check_proof(msg: &Message, from: &str, id: &str, expected_did: &str) -> Resul
 }
 
 fn attachment_bytes(msg: &Message, id: &str) -> Option<Vec<u8>> {
-    let a = msg
-        .attachments
-        .iter()
-        .flatten()
-        .find(|a| a.id.as_deref() == Some(id))?;
-    match &a.data {
-        didcomm::AttachmentData::Base64 { value } => STANDARD.decode(&value.base64).ok(),
-        _ => None,
-    }
+    STANDARD
+        .decode(msg.attachment(id)?.data["base64"].as_str()?)
+        .ok()
 }
 
 /// The fingerprint shown on the website and in the wallet: the first 8

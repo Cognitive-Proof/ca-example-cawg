@@ -102,7 +102,7 @@ wallet → ack         (after checking the chain)
 
 **challenge.** Body: `{ "nonce": "…", "method": "enrollment" | "email-code" | "did-web" |
 "renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to": "<email>"` for `email-code`. The challenge
-lasts 15 minutes, or 24 hours for `email-code`.
+lasts 15 minutes, or 55 minutes for `email-code`.
 
 **response.** `thid` = the request's id. Body: `{ "nonce": "<from the challenge>" }`, plus
 `"code": "123456"` for `email-code`. It must carry a `proof` attachment by the key being
