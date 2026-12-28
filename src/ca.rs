@@ -177,8 +177,8 @@ impl Ca {
         params.custom_extensions = vec![certificate_policies(policy_oid)?];
 
         let mut serial: [u8; 16] = rand::random();
-        serial[0] &= 0x7f;
-        serial[0] |= 0x01; // no leading zero byte, so the hex form is stable
+        // Positive, and no leading zero digit in the hex form
+        serial[0] = serial[0] & 0x7f | 0x10;
         params.serial_number = Some(SerialNumber::from_slice(&serial));
         let now = OffsetDateTime::now_utc();
         params.not_before = now - Duration::minutes(5);

@@ -73,8 +73,8 @@ async fn main() -> anyhow::Result<()> {
 /// it to stop.
 const STOP_WAIT: Duration = Duration::from_secs(8);
 
-/// Waits until the CA is asked to stop, and then for what wallets have sent
-/// to be recorded: a renewal's `ack` revokes the old certificate.
+/// Waits until the CA is asked to stop, and then for
+/// exchanges to have their effect, which is saved then.
 async fn when_exchanges_end(service: Arc<Service>) {
     asked_to_stop().await;
     tracing::info!("stopping");

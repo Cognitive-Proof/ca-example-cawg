@@ -11,7 +11,10 @@ use owt_didcomm::{
 use serde_json::Value;
 use tokio_tungstenite::{tungstenite::Message as WsMessage, MaybeTlsStream, WebSocketStream};
 
-use crate::didcomm::{proof, signing::WalletKey};
+use crate::{
+    didcomm::{proof, signing::WalletKey},
+    now_secs,
+};
 
 /// A wallet's pairwise identity: a did:peer:2 with no service endpoint (it
 /// only receives on its own WebSocket).
@@ -69,6 +72,7 @@ impl WalletClient {
             client: self.clone(),
             inviter: inviter.clone(),
             stream,
+            deadline: 0,
         })
     }
 }
@@ -78,17 +82,32 @@ pub struct WsSession {
     client: WalletClient,
     inviter: Inviter,
     stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    /// When the exchange ends, from its opening message.
+    deadline: u64,
 }
 
+/// How long an exchange may last: a person has to find an email, or confirm
+/// a fingerprint.
+const EXCHANGE_SECS: u64 = 60 * 60;
+
 impl WsSession {
-    /// A message from this wallet to the inviter. The first message of a
-    /// connection carries the invitation id as `pthid`.
-    pub fn message(&self, type_: &str, body: Value, thid: Option<&str>) -> Message {
-        let message = Message::new(type_, body);
+    /// A message from this wallet to the inviter. One without `thid` opens
+    /// an exchange: it carries the invitation id as `pthid`, and says when
+    /// the exchange ends.
+    pub fn message(&mut self, type_: &str, body: Value, thid: Option<&str>) -> Message {
+        if thid.is_none() {
+            self.deadline = now_secs() as u64 + EXCHANGE_SECS;
+        }
+        let message = Message::new(type_, body).expires_time(self.deadline);
         self.address(match thid {
             Some(thid) => message.thid(thid),
             None => message.pthid(self.inviter.invitation.id.clone()),
         })
+    }
+
+    /// When the exchange ends.
+    pub fn deadline(&self) -> u64 {
+        self.deadline
     }
 
     /// Fills in `from` and `to`.

@@ -3,11 +3,14 @@
 
 use std::{
     collections::BTreeMap,
+    io::Write as _,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 use anyhow::Result;
+use owt_agent::{Connection, Invitation, OwnDid};
+use owt_didcomm::Message;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{Method, Profile};
@@ -23,6 +26,47 @@ pub struct State {
     pub outbox: Vec<Email>,
     #[serde(default)]
     pub crl_number: u64,
+    /// Finished exchanges, by invitation id, to answer a wallet that missed
+    /// the answer. In the same file as what they did, so that one can't be
+    /// saved without the other.
+    #[serde(default)]
+    pub exchanges: BTreeMap<String, Exchange>,
+    /// The codes mailed to wallets' addresses in the last hour.
+    #[serde(default)]
+    pub deliveries: Vec<Delivery>,
+}
+
+/// A connection whose exchange had its effect: a certificate was issued or
+/// revoked.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Exchange {
+    pub invitation: Invitation,
+    /// Our DID of the connection, with its private keys.
+    pub did: OwnDid,
+    pub connection: Connection,
+    pub thid: String,
+    /// The certificate issued, waiting for its `ack`; none for a `revoke`.
+    pub serial: Option<String>,
+    /// When to forget it.
+    pub until: i64,
+    /// The wallet's messages, by id.
+    pub receipts: BTreeMap<String, Receipt>,
+}
+
+/// A message we got, and the last answer to it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    /// Of the whole message.
+    pub digest: String,
+    pub answer: Option<Message>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Delivery {
+    pub mailbox: String,
+    /// The connection's invitation.
+    pub invitation: String,
+    pub at: i64,
 }
 
 /// A web enrollment (proofing method `enrollment`).
@@ -121,7 +165,18 @@ impl Store {
         let mut state = self.state.lock().unwrap();
         let out = f(&mut state);
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&*state)?)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            // It holds the keys of finished connections
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(&*state)?)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, &self.path)?;
         Ok(out)
     }

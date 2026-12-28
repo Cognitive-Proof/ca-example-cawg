@@ -12,7 +12,7 @@
 //! Trust Ping 2.0 and Discover Features 2.0.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use owt_agent::{
     protocols::{problem_report, PROBLEM_REPORT, REPORT_PROBLEM_PROTOCOL},
     records::canonical_did,
-    AgentConfig, AgentEvent, Hooks, Invitation, Outcome, OwnDid, PeerMethod, Protocol,
+    AgentConfig, AgentError, AgentEvent, Connection, Hooks, Invitation, Outcome, OwnDid,
+    PeerMethod, Protocol,
 };
 use owt_didcomm::{
     did::web::{did_web_of, WebDid},
@@ -35,8 +36,10 @@ use crate::{
     didcomm::{
         keys::KeyPair,
         open::{OpenInvitation, OpenInvitations},
+        proof::{self, message_digest},
     },
     protocol::{self, PIURI},
+    store::{Exchange, Receipt},
 };
 
 /// A message for a connection's handler, with its authenticated sender.
@@ -61,6 +64,38 @@ struct Enrollment {
     /// The framework's connection, once a wallet took the invitation.
     connection: Option<String>,
     inbox: mpsc::UnboundedSender<Inbound>,
+    /// The wallet's messages, by id: a retry gets the same answer, and has
+    /// no other effect.
+    receipts: BTreeMap<String, Receipt>,
+    /// It had its effect, which is saved with its answer.
+    settled: bool,
+}
+
+impl Enrollment {
+    /// What to answer to `message` at once; none if the handler gets it.
+    fn retried(&mut self, message: &Message) -> Result<Option<Outcome>> {
+        let digest = message_digest(message)?;
+        let Some(receipt) = self.receipts.get(&message.id) else {
+            let receipt = Receipt {
+                digest,
+                answer: None,
+            };
+            self.receipts.insert(message.id.clone(), receipt);
+            return Ok(None);
+        };
+        Ok(Some(if receipt.digest != digest {
+            Outcome::Reply(Box::new(problem_report(
+                message,
+                protocol::problem::UNEXPECTED,
+                "another message had this id",
+            )))
+        } else if let Some(answer) = &receipt.answer {
+            Outcome::Reply(Box::new(answer.clone()))
+        } else {
+            // Its handler is still at it, or it needs no answer
+            Outcome::Done
+        }))
+    }
 }
 
 /// The enrollments under way, by invitation id.
@@ -112,15 +147,24 @@ impl Protocol for EnrollProtocol {
     ) -> owt_agent::Result<Outcome> {
         let message = &inbound.message;
         let delivered = {
-            let enrollments = self.0.running.lock().unwrap();
-            enrollments
-                .values()
-                .find(|e| e.connection.as_ref() == Some(&inbound.connection_id))
-                .is_some_and(|e| {
-                    let from = message.from.clone().unwrap_or_default();
-                    let message = message.clone();
-                    e.inbox.send(Inbound { message, from }).is_ok()
-                })
+            let mut enrollments = self.0.running.lock().unwrap();
+            let enrollment = enrollments
+                .values_mut()
+                .find(|e| e.connection.as_ref() == Some(&inbound.connection_id));
+            match enrollment {
+                Some(e) => {
+                    let retried = e.retried(message);
+                    match retried.map_err(|e| AgentError::Protocol(format!("{e:#}")))? {
+                        Some(outcome) => return Ok(outcome),
+                        None => {
+                            let from = message.from.clone().unwrap_or_default();
+                            let message = message.clone();
+                            e.inbox.send(Inbound { message, from }).is_ok()
+                        }
+                    }
+                }
+                None => false,
+            }
         };
         if delivered || message.type_ == PROBLEM_REPORT {
             return Ok(Outcome::Done);
@@ -137,6 +181,8 @@ pub struct Agent {
     didcomm: owt_agent::Agent,
     did: String,
     did_json: Value,
+    /// Signs the CA's challenges.
+    key: ed25519_dalek::SigningKey,
     enrollments: Arc<Enrollments>,
 }
 
@@ -190,6 +236,7 @@ impl Agent {
             didcomm,
             did: web.did,
             did_json,
+            key: service_keys.ed25519.clone(),
             enrollments,
         })
     }
@@ -202,6 +249,14 @@ impl Agent {
     /// The document to publish at `<origin>/.well-known/did.json`.
     pub fn did_json(&self) -> &Value {
         &self.did_json
+    }
+
+    /// Adds the CA's proof to a challenge that is complete otherwise.
+    pub fn sign(&self, msg: &mut Message) -> Result<()> {
+        let kid = self.did_json["assertionMethod"][0]
+            .as_str()
+            .ok_or_else(|| anyhow!("the CA's document lists no assertion method"))?;
+        proof::attach_ca(msg, kid, &self.key)
     }
 
     /// The endpoints wallets send to, for `<origin>/didcomm`.
@@ -265,6 +320,8 @@ impl Agent {
                 our_did: open.invitation.did.clone(),
                 connection: None,
                 inbox: tx,
+                receipts: BTreeMap::new(),
+                settled: false,
             },
         );
         Pending {
@@ -275,10 +332,112 @@ impl Agent {
         }
     }
 
-    /// Whether an exchange with a wallet is under way: a restart loses it.
+    /// Whether an exchange with a wallet is under way: a restart loses it
+    /// until it had its effect.
     pub fn busy(&self) -> bool {
         let running = self.enrollments.running.lock().unwrap();
-        running.values().any(|e| e.connection.is_some())
+        running
+            .values()
+            .any(|e| e.connection.is_some() && !e.settled)
+    }
+
+    /// What to save with an exchange's effect: its connection, and `answer`
+    /// as the answer to message `to`. Its wallet gets that answer again if
+    /// it asks again, also after a restart.
+    pub async fn exchange(
+        &self,
+        invitation_id: &str,
+        to: &Message,
+        answer: &Message,
+        serial: Option<String>,
+        until: i64,
+    ) -> Result<Exchange> {
+        let connection = self.connection(invitation_id).await?;
+        let storage = self.didcomm.storage();
+        let gone = |what: &str| anyhow!("the connection's {what} is gone");
+        let invitation = storage.load::<Invitation>(invitation_id).await?;
+        let did = storage
+            .load::<OwnDid>(&canonical_did(&connection.our_did))
+            .await?;
+        self.answered(invitation_id, to, answer);
+        let running = self.enrollments.running.lock().unwrap();
+        let receipts = running
+            .get(invitation_id)
+            .map(|e| e.receipts.clone())
+            .unwrap_or_default();
+        Ok(Exchange {
+            invitation: invitation.ok_or_else(|| gone("invitation"))?.value,
+            did: did.ok_or_else(|| gone("DID"))?.value,
+            connection,
+            thid: to.thread_id().to_string(),
+            serial,
+            until,
+            receipts,
+        })
+    }
+
+    /// The exchange is saved, so a restart doesn't lose it.
+    pub fn settle(&self, invitation_id: &str) {
+        let mut running = self.enrollments.running.lock().unwrap();
+        if let Some(e) = running.get_mut(invitation_id) {
+            e.settled = true;
+        }
+    }
+
+    /// Takes up a saved exchange again. Call it before serving.
+    pub async fn resume(&self, exchange: &Exchange) -> Result<Pending> {
+        let storage = self.didcomm.storage();
+        storage.insert(exchange.did.clone()).await?;
+        // Used, so nobody else can take it
+        let mut invitation = exchange.invitation.clone();
+        invitation.used = true;
+        storage.insert(invitation.clone()).await?;
+        storage.insert(exchange.connection.clone()).await?;
+        let (tx, inbox) = mpsc::unbounded_channel();
+        self.enrollments.running.lock().unwrap().insert(
+            invitation.id.clone(),
+            Enrollment {
+                our_did: invitation.did.clone(),
+                connection: Some(exchange.connection.id.clone()),
+                inbox: tx,
+                receipts: exchange.receipts.clone(),
+                settled: true,
+            },
+        );
+        Ok(Pending {
+            invitation,
+            expires: exchange.until,
+            enrollment: None,
+            inbox,
+        })
+    }
+
+    async fn connection(&self, invitation_id: &str) -> Result<Connection> {
+        let id = {
+            let running = self.enrollments.running.lock().unwrap();
+            running
+                .get(invitation_id)
+                .and_then(|e| e.connection.clone())
+        };
+        let id = id.ok_or_else(|| anyhow!("the wallet has not connected"))?;
+        Ok(self.didcomm.connection(&id).await?)
+    }
+
+    /// `msg` with the addresses it will be sent with, to sign or save it.
+    pub async fn address(&self, invitation_id: &str, mut msg: Message) -> Result<Message> {
+        let connection = self.connection(invitation_id).await?;
+        msg.from = Some(connection.our_did);
+        msg.to = Some(vec![connection.their_did]);
+        Ok(msg)
+    }
+
+    /// Remembers `answer` as the answer to the wallet's message `to`.
+    pub fn answered(&self, invitation_id: &str, to: &Message, answer: &Message) {
+        let mut running = self.enrollments.running.lock().unwrap();
+        let receipts = running.get_mut(invitation_id).map(|e| &mut e.receipts);
+        if let Some(receipt) = receipts.and_then(|r| r.get_mut(&to.id)) {
+            receipt.answer = Some(answer.clone());
+        }
     }
 
     /// Forgets an invitation, its connection and its keys.
@@ -297,13 +456,7 @@ impl Agent {
     /// Sends `msg` to the wallet that took the invitation, over its
     /// WebSocket, filling in `from` and `to`.
     pub async fn send_on(&self, invitation_id: &str, msg: Message) -> Result<()> {
-        let connection = {
-            let enrollments = self.enrollments.running.lock().unwrap();
-            enrollments
-                .get(invitation_id)
-                .and_then(|e| e.connection.clone())
-        };
-        let connection = connection.ok_or_else(|| anyhow!("the wallet has not connected"))?;
-        Ok(self.didcomm.send(&connection, msg).await?)
+        let connection = self.connection(invitation_id).await?;
+        Ok(self.didcomm.send(&connection.id, msg).await?)
     }
 }

@@ -2,18 +2,16 @@
 //! enrollment that the `enrollment` proofing method relies on.
 //!
 //! Each invitation runs one connection task: it waits for a `request` (or
-//! a `revoke`), sends a `challenge`, checks the signed `response` and the
-//! proofing, issues, and waits for the `ack`.
+//! a `revoke`), sends a signed `challenge`, checks the signed `response` and
+//! the proofing, and issues. The certificate is saved with the message that
+//! carries it, so a wallet that missed the message gets it again.
 
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{anyhow, bail, Context as _, Result};
-use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64URL},
-    Engine as _,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use owt_agent::protocols::problem_report;
-use owt_didcomm::{Attachment, Message};
+use owt_didcomm::{did::same_did, Attachment, Message};
 use rand::Rng as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -30,11 +28,10 @@ use crate::{
     mail::Resend,
     now_secs,
     protocol::{
-        self, problem, Method, Profile, ACK, CHALLENGE, ISSUE, PROBLEM_REPORT, REQUEST, RESPONSE,
-        REVOKE, STATUS,
+        self, problem, Method, Profile, ACK, CHALLENGE, DECLINE, ISSUE, PROBLEM_REPORT, REQUEST,
+        RESPONSE, REVOKE, STATUS,
     },
-    store::Email,
-    store::{CertRecord, Enrollment, Revocation, Store},
+    store::{CertRecord, Delivery, Email, Enrollment, Exchange, Revocation, State, Store},
     x509,
 };
 
@@ -42,13 +39,19 @@ use crate::{
 pub const INVITATION_TTL: i64 = 15 * 60;
 /// How long a code entered on the website lasts.
 pub const EMAIL_CODE_TTL: i64 = 24 * 60 * 60;
-/// How long a challenge stays open (`email-code`: longer, to find the email).
-/// The wallet waits on its WebSocket, which Cloud Run cuts after an hour.
+/// How long the wallet has to respond to a challenge.
 pub const CHALLENGE_TTL: i64 = 15 * 60;
-pub const WALLET_CODE_TTL: i64 = 55 * 60;
-/// How long the person has to confirm the fingerprint on the website.
-pub const CONFIRM_TTL: i64 = 15 * 60;
-pub const ACK_TTL: i64 = 5 * 60;
+/// The same for `email-code`, and so how long an emailed code lasts.
+pub const WALLET_CODE_TTL: i64 = 10 * 60;
+/// How long a finished exchange is kept after it expires, to answer retries.
+pub const RECEIPT_TTL: i64 = 24 * 60 * 60;
+/// Limits on codes for wallets, in [`DELIVERY_WINDOW`] seconds.
+pub const DELIVERY_WINDOW: i64 = 60 * 60;
+pub const DELIVERY_PAUSE: i64 = 60;
+pub const CONNECTION_DELIVERIES: usize = 3;
+/// After this many to one mailbox, a code is long.
+pub const SHORT_CODES: usize = 3;
+pub const MAILBOX_DELIVERIES: usize = 10;
 pub const MAX_CODE_ATTEMPTS: u32 = 5;
 /// Renewal without new proofing is allowed up to this long after the
 /// identity was last proofed.
@@ -83,11 +86,19 @@ enum Binding {
 enum Stop {
     Refuse(&'static str, String),
     Quiet(String),
+    /// The wallet started over with another `request`, for a new code.
+    Again(Box<Inbound>),
 }
 
-impl<E: Into<anyhow::Error>> From<E> for Stop {
-    fn from(e: E) -> Self {
-        Stop::Quiet(format!("{:#}", e.into()))
+impl From<protocol::Fault> for Stop {
+    fn from((code, comment): protocol::Fault) -> Self {
+        Stop::Refuse(code, comment)
+    }
+}
+
+impl From<anyhow::Error> for Stop {
+    fn from(e: anyhow::Error) -> Self {
+        Stop::Quiet(format!("{e:#}"))
     }
 }
 
@@ -103,10 +114,7 @@ impl Service {
         origin: &str,
         resend: Option<Resend>,
     ) -> Arc<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .expect("HTTP client");
+        let http = web::client();
         Arc::new(Self {
             agent,
             ca,
@@ -321,26 +329,7 @@ impl Service {
 
     /// Revokes a certificate. Returns false if it was already revoked.
     pub fn revoke(&self, serial: &str, reason: &str) -> Result<bool> {
-        let reason = if ca::REASONS.contains(&reason) {
-            reason
-        } else {
-            "unspecified"
-        };
-        self.store.write(|s| {
-            let cert = s
-                .certificates
-                .get_mut(serial)
-                .ok_or_else(|| anyhow!("no certificate {serial}"))?;
-            if cert.revoked.is_some() {
-                return Ok(false);
-            }
-            cert.revoked = Some(Revocation {
-                at: now_secs(),
-                reason: reason.into(),
-            });
-            s.crl_number += 1;
-            Ok(true)
-        })?
+        self.store.write(|s| revoke(s, serial, reason))?
     }
 
     /// The current CRL (DER).
@@ -363,61 +352,21 @@ impl Service {
     /// `did-web`: the service's did:web document, fetched from its origin,
     /// lists `key` as an assertion method.
     async fn check_did_web(&self, did: &str, key: &PublicKey) -> Result<()> {
-        let url = web::did_json_url(did).ok_or_else(|| anyhow!("not a did:web"))?;
-        let doc: Value = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .with_context(|| format!("fetch {url}"))?
-            .json()
-            .await
-            .with_context(|| format!("{url} is not a DID document"))?;
-        if doc["id"] != did {
-            bail!("{url} is the document of {}, not {did}", doc["id"]);
-        }
-        let multibase = key.multibase();
-        let methods = doc["verificationMethod"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let resolve = |id: &str| -> Option<Value> {
-            let abs = if id.starts_with('#') {
-                format!("{did}{id}")
-            } else {
-                id.to_string()
-            };
-            methods
-                .iter()
-                .find(|m| {
-                    m["id"]
-                        .as_str()
-                        .is_some_and(|mid| mid == abs || format!("{did}{mid}") == abs)
-                })
-                .cloned()
-        };
-        let matches = |vm: &Value| {
-            vm["publicKeyMultibase"].as_str() == Some(&multibase)
-                || key.matches_jwk(&vm["publicKeyJwk"])
-        };
-        let listed =
-            doc["assertionMethod"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|entry| match entry {
-                    Value::String(id) => {
-                        id.starts_with(&format!("did:key:{multibase}"))
-                            || resolve(id).is_some_and(|vm| matches(&vm))
-                    }
-                    Value::Object(_) => matches(entry),
-                    _ => false,
-                });
-        if !listed {
+        let doc = web::document(&self.http, did).await?;
+        if !web::assertion_keys(&doc).iter().any(|(_, k)| k == key) {
             bail!("{did}'s assertionMethod doesn't list this key");
         }
         Ok(())
+    }
+
+    // ---- Codes for wallets ----
+
+    /// Counts a code about to be mailed to `mailbox` for the wallet of
+    /// `invitation`. Returns whether it must be a long one, or why it can't
+    /// be sent.
+    fn count_delivery(&self, invitation: &str, mailbox: &str) -> Result<Result<bool, String>> {
+        self.store
+            .write(|s| count_delivery(&mut s.deliveries, invitation, mailbox, now_secs()))
     }
 
     // ---- DIDComm connections ----
@@ -447,47 +396,59 @@ impl Service {
         for pending in open {
             self.spawn(pending);
         }
+        let now = now_secs();
+        let kept: Vec<Exchange> = self.store.write(|s| {
+            s.exchanges.retain(|_, e| e.until > now);
+            s.exchanges.values().cloned().collect()
+        })?;
+        for exchange in kept {
+            let mut conn = Conn::new(self, self.agent.resume(&exchange).await?);
+            tokio::spawn(async move {
+                conn.settled(&exchange).await;
+            });
+        }
         Ok(())
     }
 
     fn spawn(self: &Arc<Self>, pending: Pending) {
         let svc = self.clone();
-        let binding = match pending.enrollment {
-            Some(id) => Binding::Enrollment(id),
+        let binding = match &pending.enrollment {
+            Some(id) => Binding::Enrollment(id.clone()),
             None => Binding::Public,
         };
         tokio::spawn(async move {
-            let mut conn = Conn {
-                svc: svc.clone(),
-                inbox: pending.inbox,
-                invitation_id: pending.invitation.id,
-                expires: pending.expires,
-                thid: None,
+            let mut conn = Conn::new(&svc, pending);
+            let stop = match conn.run(&binding).await {
+                Ok(exchange) => return conn.settled(&exchange).await,
+                Err(stop) => stop,
             };
-            if let Err(stop) = conn.run(&binding).await {
-                let (code, comment) = match stop {
-                    Stop::Refuse(code, comment) => (Some(code), comment),
-                    Stop::Quiet(comment) => (None, comment),
-                };
-                tracing::info!(
-                    invitation = conn.invitation_id,
-                    "enrollment stopped: {comment}"
-                );
-                if let Binding::Enrollment(id) = &binding {
-                    let _ = svc.store.write(|s| {
-                        if let Some(e) = s.enrollments.get_mut(id) {
-                            if e.serial.is_none() {
-                                e.error = Some(comment.clone());
-                            }
-                        }
-                    });
-                }
-                if let (Some(code), Some(thid)) = (code, conn.thid.clone()) {
-                    let msg =
-                        Message::new(PROBLEM_REPORT, json!({ "code": code, "comment": comment }))
-                            .pthid(thid);
-                    let _ = svc.agent.send_on(&conn.invitation_id, msg).await;
-                }
+            let (code, comment) = match stop {
+                Stop::Refuse(code, comment) => (Some(code), comment),
+                Stop::Quiet(comment) => (None, comment),
+                Stop::Again(_) => (None, "the wallet started over".into()),
+            };
+            tracing::info!(
+                invitation = conn.invitation_id,
+                "enrollment stopped: {comment}"
+            );
+            if let Binding::Enrollment(id) = &binding {
+                let _ = svc.store.write(|s| {
+                    let e = s.enrollments.get_mut(id);
+                    // Unless a newer invitation took over
+                    if let Some(e) = e.filter(|e| {
+                        e.serial.is_none() && e.invitation_id.as_ref() == Some(&conn.invitation_id)
+                    }) {
+                        e.error = Some(comment.clone());
+                        e.pending_key = None;
+                        e.fingerprint = None;
+                        e.confirmed = false;
+                    }
+                });
+            }
+            if let (Some(code), Some(thid)) = (code, conn.thid.clone()) {
+                let msg = Message::new(PROBLEM_REPORT, json!({ "code": code, "comment": comment }))
+                    .pthid(thid);
+                let _ = svc.agent.send_on(&conn.invitation_id, msg).await;
             }
             svc.agent.close(&conn.invitation_id).await;
         });
@@ -500,8 +461,11 @@ struct Conn {
     invitation_id: String,
     /// When the invitation stops waiting for a wallet.
     expires: i64,
+    our_did: String,
     /// The exchange's thread, once known, for a final problem report.
     thid: Option<String>,
+    /// When the exchange ends, once it began: its first message says.
+    ends: Option<u64>,
 }
 
 /// The request, once checked.
@@ -516,28 +480,65 @@ struct Request {
 }
 
 impl Conn {
-    async fn run(&mut self, binding: &Binding) -> Result<(), Stop> {
-        let first = self.next(self.expires).await?;
-        match first.message.type_.as_str() {
-            REQUEST => self.enroll(first, binding).await,
-            REVOKE if matches!(binding, Binding::Public) => self.revoke(first).await,
-            other => {
-                self.thid = Some(
-                    first
-                        .message
-                        .thid
-                        .clone()
-                        .unwrap_or_else(|| first.message.id.clone()),
-                );
-                refuse(
+    fn new(svc: &Arc<Service>, pending: Pending) -> Self {
+        Self {
+            svc: svc.clone(),
+            inbox: pending.inbox,
+            our_did: pending.invitation.did,
+            invitation_id: pending.invitation.id,
+            expires: pending.expires,
+            thid: None,
+            ends: None,
+        }
+    }
+
+    /// Runs the exchange up to its effect, which is saved when this returns.
+    async fn run(&mut self, binding: &Binding) -> Result<Exchange, Stop> {
+        let mut first = self.next(self.expires).await?;
+        loop {
+            let done = match first.message.type_.as_str() {
+                REQUEST => self.enroll(first, binding).await,
+                REVOKE if matches!(binding, Binding::Public) => self.revoke(first).await,
+                other => refuse(
                     problem::UNEXPECTED,
                     format!("expected a request, got {other}"),
-                )
+                ),
+            };
+            match done {
+                Err(Stop::Again(request)) => first = *request,
+                done => return done,
             }
         }
     }
 
-    async fn enroll(&mut self, inbound: Inbound, binding: &Binding) -> Result<(), Stop> {
+    /// Takes the exchange's opening message.
+    fn opens(&mut self, msg: &Message, longest: u64) -> Result<(), Stop> {
+        self.thid = Some(msg.id.clone());
+        self.ends = msg.expires_time;
+        protocol::check_lifetime(msg, longest)?;
+        if msg.thid.as_ref().is_some_and(|thid| *thid != msg.id) {
+            return refuse(problem::UNEXPECTED, "this message starts a thread");
+        }
+        if msg.pthid.as_ref() != Some(&self.invitation_id) {
+            return refuse(problem::UNEXPECTED, "pthid must be the invitation's id");
+        }
+        Ok(())
+    }
+
+    fn deadline(&self) -> i64 {
+        self.ends.map_or(self.expires, |ends| ends as i64)
+    }
+
+    /// A message of this exchange, which ends with it.
+    fn message(&self, type_: &str, body: Value) -> Message {
+        let msg = Message::new(type_, body).expires_time(self.deadline() as u64);
+        match &self.thid {
+            Some(thid) => msg.thid(thid.clone()),
+            None => msg,
+        }
+    }
+
+    async fn enroll(&mut self, inbound: Inbound, binding: &Binding) -> Result<Exchange, Stop> {
         let req = self.check_request(&inbound, binding)?;
         let from = inbound.from;
 
@@ -548,46 +549,83 @@ impl Conn {
         } else {
             CHALLENGE_TTL
         };
-        let deadline = now_secs() + ttl;
-        let mut body =
-            json!({ "nonce": nonce, "method": req.method.as_str(), "alg": [req.key.alg()] });
+        let deadline = (now_secs() + ttl).min(self.deadline());
+        let mut body = json!({
+            "ca_did": self.svc.agent.did(),
+            "nonce": nonce,
+            "method": req.method.as_str(),
+            "alg": [req.key.alg()],
+        });
         let mut code_hash = None;
         if req.method == Method::EmailCode {
             let email = req.identifier.trim_start_matches("mailto:");
-            let code = six_digits();
+            let long = match self.svc.count_delivery(&self.invitation_id, email)? {
+                Ok(long) => long,
+                Err(why) => return refuse(problem::PROOFING_FAILED, why),
+            };
+            let code = if long { long_code() } else { six_digits() };
             code_hash = Some(sha256(&code));
-            self.svc.send_email(
-                email,
-                "Your NotSSL enrollment code",
-                &format!(
-                    "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 55 minutes. If it wasn't you, ignore this email."
-                ),
-            )
-            .await?;
+            let ca = web::shown_host(self.svc.agent.did());
+            let text = code_email(email, &ca, &req.key.fingerprint(), &code);
+            self.svc
+                .send_email(email, "Your NotSSL enrollment code", &text)
+                .await?;
             body["sent_to"] = json!(email);
         }
-        let challenge = Message::new(CHALLENGE, body)
-            .thid(req.thid.clone())
-            .expires_time(deadline as u64);
-        self.send(challenge).await?;
+        let challenge = self
+            .message(CHALLENGE, body)
+            .expires_time(deadline.max(0) as u64);
+        let mut challenge = self.address(challenge).await?;
+        self.svc.agent.sign(&mut challenge)?;
+        self.answer(&inbound.message, challenge).await;
 
         // Response, and proofing.
+        let proofs: &[&str] = match &req.renews {
+            Some(_) => &[PROOF, PRIOR_PROOF],
+            None => &[PROOF],
+        };
+        let fields: &[&str] = match req.method {
+            Method::EmailCode => &["nonce", "code"],
+            _ => &["nonce"],
+        };
         let mut attempts = 0;
-        loop {
+        let response = loop {
             let inbound = self.next(deadline).await?;
             let msg = &inbound.message;
+            if msg.type_ == REQUEST && req.method == Method::EmailCode {
+                // For a new code. One that can't be sent leaves this one be.
+                let mailbox = mailbox(msg.body["identifier"].as_str().unwrap_or_default());
+                let allowed = self.svc.store.read(|s| {
+                    delivery_allowed(&s.deliveries, &self.invitation_id, &mailbox, now_secs())
+                });
+                match allowed {
+                    Ok(_) => return Err(Stop::Again(Box::new(inbound))),
+                    Err(why) => {
+                        let report = problem_report(msg, problem::PROOFING_FAILED, &why);
+                        self.answer(msg, report).await;
+                        continue;
+                    }
+                }
+            }
             if msg.type_ != RESPONSE || msg.thid.as_deref() != Some(&req.thid) {
                 return refuse(
                     problem::UNEXPECTED,
                     format!("expected a response in this thread, got {}", msg.type_),
                 );
             }
+            protocol::check_shape(msg, fields, proofs)?;
             if msg.body["nonce"].as_str() != Some(&nonce) {
                 return refuse(problem::INVALID_NONCE, "the nonce isn't the one sent");
             }
-            check_proof(msg, &from, PROOF, &req.key_did)?;
-            if let Some(old) = &req.renews {
-                check_proof(msg, &from, PRIOR_PROOF, &old.key)?;
+            match &req.renews {
+                None => check_proof(msg, &from, PROOF, proofs, &req.key_did)?,
+                Some(old) => {
+                    let signed = check_proof(msg, &from, PROOF, proofs, &req.key_did)
+                        .and_then(|()| check_proof(msg, &from, PRIOR_PROOF, proofs, &old.key));
+                    if let Err(Stop::Refuse(_, why)) = signed {
+                        return refuse(problem::RENEWAL_REFUSED, why);
+                    }
+                }
             }
             match req.method {
                 Method::EmailCode => {
@@ -606,7 +644,7 @@ impl Conn {
                             problem::WRONG_CODE,
                             &format!("that code isn't right; {left} tries left"),
                         );
-                        self.send(report).await?;
+                        self.answer(msg, report).await;
                         continue;
                     }
                 }
@@ -619,15 +657,18 @@ impl Conn {
                     let Binding::Enrollment(id) = binding else {
                         unreachable!("enrollment is only chosen for bound invitations")
                     };
-                    self.await_confirmation(id, &req).await?;
+                    self.await_confirmation(id, &req, msg).await?;
                 }
                 Method::Renewal => {}
             }
-            break;
-        }
+            break inbound.message;
+        };
 
         // Issue.
         let now = now_secs();
+        if now >= self.deadline() {
+            return refuse(problem::EXPIRED, "the enrollment has expired");
+        }
         let (policy_oid, proofed_at) = match &req.renews {
             Some(old) => (old.policy.clone(), old.proofed_at),
             None => (
@@ -656,7 +697,7 @@ impl Conn {
             .svc
             .ca
             .issue(&req.key, subject, &policy_oid, Some(cap))
-            .map_err(|e| Stop::Quiet(format!("issue: {e:#}")))?;
+            .context("issue")?;
         let enrollment = match binding {
             Binding::Enrollment(id) => Some(id.clone()),
             Binding::Public => None,
@@ -677,60 +718,133 @@ impl Conn {
             renews: req.renews.as_ref().map(|o| o.serial.clone()),
             revoked: None,
         };
+        let issue = self
+            .message(
+                ISSUE,
+                json!({ "serial": issued.serial, "not_after": rfc3339(issued.not_after), "assurance": policy_oid }),
+            )
+            .attach(
+                Attachment::base64("chain", issued.chain_pem.as_bytes())
+                    .media_type(protocol::CHAIN_MEDIA_TYPE),
+            );
+        let issue = self.address(issue).await?;
+        let exchange = self
+            .exchange(&response, &issue, Some(issued.serial.clone()))
+            .await?;
         self.svc.store.write(|s| {
-            s.certificates.insert(record.serial.clone(), record);
-            if let Some(e) = enrollment.as_ref().and_then(|id| s.enrollments.get_mut(id)) {
-                e.serial = Some(issued.serial.clone());
-                e.error = None;
-            }
-        })?;
-        let issue = Message::new(
-            ISSUE,
-            json!({ "serial": issued.serial, "not_after": rfc3339(issued.not_after), "assurance": policy_oid }),
-        )
-        .thid(req.thid.clone())
-        .attach(
-            Attachment::base64("chain", issued.chain_pem.as_bytes())
-                .media_type(protocol::CHAIN_MEDIA_TYPE),
-        );
-        self.send(issue).await?;
-
-        // Ack.
-        match self.next(now_secs() + ACK_TTL).await {
-            Ok(inbound)
-                if inbound.message.type_ == ACK
-                    && inbound.message.body["serial"].as_str() == Some(&issued.serial) =>
-            {
-                self.svc.store.write(|s| {
-                    if let Some(c) = s.certificates.get_mut(&issued.serial) {
-                        c.acked = true;
-                    }
-                })?;
-                if let Some(old) = &req.renews {
-                    self.svc.revoke(&old.serial, "superseded")?;
+            // Another connection may have got there first
+            if let Some(old) = &req.renews {
+                if !renewable(s, &old.serial, now) {
+                    return refuse(
+                        problem::RENEWAL_REFUSED,
+                        "that certificate can't be renewed any more",
+                    );
                 }
-                Ok(())
             }
-            Ok(inbound) => refuse(
-                problem::UNEXPECTED,
-                format!("expected an ack, got {}", inbound.message.type_),
-            ),
-            Err(Stop::Quiet(reason)) if reason.starts_with("problem report") => {
-                // The wallet refused the certificate (e.g. chain-mismatch),
-                // so it will never be used.
-                self.svc.revoke(&issued.serial, "cessationOfOperation")?;
-                Err(Stop::Quiet(reason))
+            if key_reused(s, &req.key_did, &req.identifier) {
+                return refuse(
+                    problem::KEY_REUSED,
+                    "this key is certified for another identity",
+                );
             }
-            Err(stop) => Err(stop),
+            if let Some(id) = &enrollment {
+                match s.enrollments.get_mut(id) {
+                    Some(e) if e.serial.is_none() => {
+                        e.serial = Some(issued.serial.clone());
+                        e.error = None;
+                    }
+                    _ => {
+                        return refuse(
+                            problem::ENROLLMENT_NOT_FOUND,
+                            "this enrollment already has its certificate",
+                        )
+                    }
+                }
+            }
+            s.certificates.insert(record.serial.clone(), record);
+            s.exchanges
+                .insert(self.invitation_id.clone(), exchange.clone());
+            Ok(())
+        })??;
+        self.svc.agent.settle(&self.invitation_id);
+        self.send(issue).await;
+        Ok(exchange)
+    }
+
+    /// After the effect: takes the wallet's `ack` of its certificate, or its
+    /// refusal, until the exchange is forgotten. The agent answers retries.
+    async fn settled(&mut self, exchange: &Exchange) {
+        let svc = self.svc.clone();
+        while let Some(inbound) = self.receive(exchange.until).await {
+            let msg = &inbound.message;
+            let result = match (&exchange.serial, msg.type_.as_str()) {
+                (Some(serial), ACK)
+                    if msg.thid.as_deref() == Some(&exchange.thid)
+                        && protocol::check_shape(msg, &["serial"], &[]).is_ok()
+                        && msg.body["serial"].as_str() == Some(serial) =>
+                {
+                    svc.store.write(|s| {
+                        if let Some(c) = s.certificates.get_mut(serial) {
+                            c.acked = true;
+                        }
+                    })
+                }
+                (Some(serial), PROBLEM_REPORT)
+                    if msg.pthid.as_deref() == Some(&exchange.thid)
+                        && !svc
+                            .store
+                            .read(|s| s.certificates.get(serial).is_some_and(|c| c.acked)) =>
+                {
+                    // The wallet refused the certificate (e.g. chain-mismatch),
+                    // so it will never be used.
+                    svc.revoke(serial, "cessationOfOperation").map(|_| ())
+                }
+                (_, PROBLEM_REPORT) => Ok(()),
+                _ => {
+                    let report = problem_report(
+                        msg,
+                        problem::UNEXPECTED,
+                        "this exchange is finished; start a new one",
+                    );
+                    self.answer(msg, report).await;
+                    Ok(())
+                }
+            };
+            if let Err(e) = result {
+                tracing::error!("could not record the wallet's answer: {e:#}");
+            }
         }
+        if let Err(e) = svc
+            .store
+            .write(|s| s.exchanges.remove(&self.invitation_id).is_some())
+        {
+            tracing::warn!("could not forget an exchange: {e:#}");
+        }
+        svc.agent.close(&self.invitation_id).await;
     }
 
     /// Checks a `request` and picks the proofing method.
     fn check_request(&mut self, inbound: &Inbound, binding: &Binding) -> Result<Request, Stop> {
         let msg = &inbound.message;
         let thid = msg.id.clone();
-        self.thid = Some(thid.clone());
         let body = &msg.body;
+        let offered = |method: Method| {
+            let mut offered = body["proofing"].as_array().into_iter().flatten();
+            offered.any(|m| m.as_str() == Some(method.as_str()))
+        };
+        self.opens(
+            msg,
+            if offered(Method::Enrollment) {
+                protocol::LONGEST_ENROLLMENT
+            } else {
+                protocol::LONGEST
+            },
+        )?;
+        protocol::check_shape(
+            msg,
+            &["profile", "identifier", "key", "proofing", "renews"],
+            &["csr"],
+        )?;
         let Ok(profile) = serde_json::from_value::<Profile>(body["profile"].clone()) else {
             return refuse(
                 problem::UNSUPPORTED_PROFILE,
@@ -763,13 +877,6 @@ impl Conn {
             Ok(_) => return refuse(problem::KEY_BINDING, "the CSR's key isn't body.key"),
             Err(e) => return refuse(problem::INVALID_CSR, format!("{e:#}")),
         }
-        let proofing: Vec<Method> = body["proofing"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| serde_json::from_value(m.clone()).ok())
-            .collect();
-
         let identifier = match profile {
             Profile::Participant => match identifier.strip_prefix("mailto:").map(str::to_lowercase)
             {
@@ -815,31 +922,51 @@ impl Conn {
                 (Method::Enrollment, None)
             }
             Binding::Public => match body["renews"].as_str() {
-                Some(serial) => match self.svc.store.read(|s| s.certificates.get(serial).cloned()) {
-                    Some(old) if old.revoked.is_none() && old.not_after > now && old.profile == profile && old.identifier == identifier => {
-                        (Method::Renewal, Some(old))
+                Some(serial) => {
+                    match self.svc.store.read(|s| s.certificates.get(serial).cloned()) {
+                        Some(old)
+                            if self.svc.store.read(|s| renewable(s, serial, now))
+                                && old.profile == profile
+                                && old.identifier == identifier =>
+                        {
+                            (Method::Renewal, Some(old))
+                        }
+                        _ => {
+                            return refuse(
+                                problem::RENEWAL_REFUSED,
+                                "that certificate can't be renewed for this identity",
+                            )
+                        }
                     }
-                    _ => return refuse(problem::RENEWAL_REFUSED, "that certificate can't be renewed for this identity"),
-                },
+                }
                 None => match profile {
-                    Profile::Agent => (Method::DidWeb, None),
-                    Profile::Participant if proofing.contains(&Method::EmailCode) => (Method::EmailCode, None),
-                    Profile::Participant if proofing.contains(&Method::Enrollment) => {
+                    Profile::Agent if offered(Method::DidWeb) => (Method::DidWeb, None),
+                    Profile::Agent => {
+                        return refuse(problem::PROOFING_FAILED, "an agent is proofed by did-web")
+                    }
+                    Profile::Participant if offered(Method::EmailCode) => (Method::EmailCode, None),
+                    Profile::Participant if offered(Method::Enrollment) => return refuse(
+                        problem::ENROLLMENT_NOT_FOUND,
+                        format!(
+                            "start a web enrollment at {}/enroll and use the invitation it shows",
+                            self.svc.origin
+                        ),
+                    ),
+                    Profile::Participant => {
                         return refuse(
-                            problem::ENROLLMENT_NOT_FOUND,
-                            format!("start a web enrollment at {}/enroll and use the invitation it shows", self.svc.origin),
+                            problem::PROOFING_FAILED,
+                            "none of the requested proofing methods is offered",
                         )
                     }
-                    Profile::Participant => return refuse(problem::PROOFING_FAILED, "none of the requested proofing methods is offered"),
                 },
             },
         };
 
-        if self.svc.store.read(|s| {
-            s.certificates
-                .values()
-                .any(|c| c.key == key_did && c.identifier != identifier)
-        }) {
+        if self
+            .svc
+            .store
+            .read(|s| key_reused(s, &key_did, &identifier))
+        {
             return refuse(
                 problem::KEY_REUSED,
                 "this key is certified for another identity",
@@ -857,29 +984,47 @@ impl Conn {
     }
 
     /// `enrollment`: shows the key's fingerprint on the website and waits
-    /// for the person to confirm it there.
-    async fn await_confirmation(&mut self, id: &str, req: &Request) -> Result<(), Stop> {
-        let fp = fingerprint(&req.key_did);
-        self.svc.store.write(|s| {
-            if let Some(e) = s.enrollments.get_mut(id) {
-                e.pending_key = Some(req.key_did.clone());
-                e.fingerprint = Some(fp.clone());
-                e.confirmed = false;
-            }
+    /// for the person to confirm it there, until the exchange ends.
+    async fn await_confirmation(
+        &mut self,
+        id: &str,
+        req: &Request,
+        response: &Message,
+    ) -> Result<(), Stop> {
+        let fp = req.key.fingerprint();
+        let current = self.svc.store.write(|s| {
+            let e = s.enrollments.get_mut(id);
+            let Some(e) = e.filter(|e| e.invitation_id.as_ref() == Some(&self.invitation_id))
+            else {
+                return false;
+            };
+            e.pending_key = Some(req.key_did.clone());
+            e.fingerprint = Some(fp.clone());
+            e.confirmed = false;
+            true
         })?;
-        let status = Message::new(STATUS, json!({ "state": "pending", "fingerprint": fp }))
-            .thid(req.thid.clone());
-        self.send(status).await?;
-        let deadline = now_secs() + CONFIRM_TTL;
+        if !current {
+            return refuse(
+                problem::ENROLLMENT_NOT_FOUND,
+                "a newer invitation replaced this one",
+            );
+        }
+        let status = self.message(STATUS, json!({ "state": "pending", "fingerprint": fp }));
+        let status = self.address(status).await?;
+        self.answer(response, status).await;
         loop {
-            if self
-                .svc
-                .enrollment(id)
-                .is_some_and(|e| e.confirmed && e.pending_key.as_deref() == Some(&req.key_did))
-            {
+            let e = self.svc.enrollment(id);
+            let e = e.filter(|e| e.invitation_id.as_ref() == Some(&self.invitation_id));
+            let Some(e) = e else {
+                return refuse(
+                    problem::NOT_CONFIRMED,
+                    "a newer invitation replaced this one",
+                );
+            };
+            if e.confirmed && e.pending_key.as_deref() == Some(&req.key_did) {
                 return Ok(());
             }
-            if now_secs() > deadline {
+            if now_secs() >= self.deadline() {
                 return refuse(
                     problem::NOT_CONFIRMED,
                     "the key wasn't confirmed on the website in time",
@@ -887,6 +1032,7 @@ impl Conn {
             }
             // A message from the wallet while waiting ends the exchange.
             if let Ok(inbound) = self.inbox.try_recv() {
+                let inbound = self.check(inbound)?;
                 return refuse(
                     problem::UNEXPECTED,
                     format!(
@@ -900,83 +1046,264 @@ impl Conn {
     }
 
     /// `revoke`, signed by the certificate's key.
-    async fn revoke(&mut self, inbound: Inbound) -> Result<(), Stop> {
+    async fn revoke(&mut self, inbound: Inbound) -> Result<Exchange, Stop> {
         let msg = &inbound.message;
-        self.thid = Some(msg.id.clone());
+        self.opens(msg, protocol::LONGEST)?;
+        protocol::check_shape(msg, &["serial", "reason"], &[PROOF])?;
         let serial = msg.body["serial"].as_str().unwrap_or_default().to_string();
         let reason = msg.body["reason"]
             .as_str()
             .unwrap_or("unspecified")
             .to_string();
-        let Some(cert) = self
+        let cert = self
             .svc
             .store
-            .read(|s| s.certificates.get(&serial).cloned())
-        else {
-            return refuse(problem::UNEXPECTED, format!("no certificate {serial}"));
+            .read(|s| s.certificates.get(&serial).cloned());
+        let Some(cert) = cert else {
+            return refuse(
+                problem::KEY_BINDING,
+                "this wallet has no such certificate here",
+            );
         };
-        check_proof(msg, &inbound.from, PROOF, &cert.key)?;
-        self.svc.revoke(&serial, &reason)?;
-        let ack = Message::new(ACK, json!({ "serial": serial, "status": "revoked" }))
-            .thid(msg.id.clone());
-        self.send(ack).await
+        if let Err(Stop::Refuse(..)) = check_proof(msg, &inbound.from, PROOF, &[PROOF], &cert.key) {
+            // The same answer: it doesn't say which serials exist
+            return refuse(
+                problem::KEY_BINDING,
+                "this wallet has no such certificate here",
+            );
+        }
+        let ack = self.message(ACK, json!({ "serial": serial }));
+        let ack = self.address(ack).await?;
+        let exchange = self.exchange(msg, &ack, None).await?;
+        self.svc.store.write(|s| {
+            revoke(s, &serial, &reason)?;
+            s.exchanges
+                .insert(self.invitation_id.clone(), exchange.clone());
+            anyhow::Ok(())
+        })??;
+        self.svc.agent.settle(&self.invitation_id);
+        self.send(ack).await;
+        Ok(exchange)
     }
 
-    /// The next message, or a stop at `deadline` or on a problem report.
-    async fn next(&mut self, deadline: i64) -> Result<Inbound, Stop> {
+    async fn receive(&mut self, deadline: i64) -> Option<Inbound> {
         let wait = Duration::from_secs(deadline.saturating_sub(now_secs()).max(0) as u64);
-        match tokio::time::timeout(wait, self.inbox.recv()).await {
-            Err(_) => refuse(problem::EXPIRED, "timed out waiting for the wallet"),
-            Ok(None) => Err(Stop::Quiet("connection closed".into())),
-            Ok(Some(inbound)) if inbound.message.type_ == PROBLEM_REPORT => Err(Stop::Quiet(
-                format!("problem report from the wallet: {}", inbound.message.body),
-            )),
-            Ok(Some(inbound)) => Ok(inbound),
+        tokio::time::timeout(wait, self.inbox.recv())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// The next message, or a stop at `deadline`, on a problem report or
+    /// when the wallet declines.
+    async fn next(&mut self, deadline: i64) -> Result<Inbound, Stop> {
+        match self.receive(deadline).await {
+            None => refuse(problem::EXPIRED, "timed out waiting for the wallet"),
+            Some(inbound) => self.check(inbound),
         }
     }
 
-    async fn send(&self, msg: Message) -> Result<(), Stop> {
-        self.svc
-            .agent
-            .send_on(&self.invitation_id, msg)
-            .await
-            .map_err(|e| Stop::Quiet(format!("send: {e:#}")))
+    fn check(&mut self, inbound: Inbound) -> Result<Inbound, Stop> {
+        let msg = &inbound.message;
+        if msg.type_ == PROBLEM_REPORT {
+            return Err(Stop::Quiet(format!(
+                "problem report from the wallet: {}",
+                msg.body
+            )));
+        }
+        let opening = matches!(msg.type_.as_str(), REQUEST | REVOKE);
+        if self.thid.is_none() {
+            self.thid = Some(msg.thread_id().to_string());
+        }
+        let ends = if opening { None } else { self.ends };
+        protocol::check_envelope(msg, now_secs(), ends)?;
+        if !msg
+            .to
+            .iter()
+            .flatten()
+            .any(|to| same_did(to, &self.our_did))
+        {
+            return refuse(problem::UNEXPECTED, "the message is for another connection");
+        }
+        if msg.type_ == DECLINE && msg.thid.is_some() && msg.thid == self.thid {
+            protocol::check_shape(msg, &["reason"], &[])?;
+            return Err(Stop::Quiet("the wallet declined".into()));
+        }
+        Ok(inbound)
+    }
+
+    async fn address(&self, msg: Message) -> Result<Message, Stop> {
+        Ok(self.svc.agent.address(&self.invitation_id, msg).await?)
+    }
+
+    /// What to save with this exchange's effect, with the answer to `to`.
+    async fn exchange(
+        &self,
+        to: &Message,
+        answer: &Message,
+        serial: Option<String>,
+    ) -> Result<Exchange, Stop> {
+        let until = self.deadline() + RECEIPT_TTL;
+        let agent = &self.svc.agent;
+        Ok(agent
+            .exchange(&self.invitation_id, to, answer, serial, until)
+            .await?)
+    }
+
+    /// Sends the answer to the wallet's message `to`, and keeps it for a
+    /// retry.
+    async fn answer(&self, to: &Message, answer: Message) {
+        self.svc.agent.answered(&self.invitation_id, to, &answer);
+        self.send(answer).await;
+    }
+
+    /// A wallet that isn't there now can ask again.
+    async fn send(&self, msg: Message) {
+        if let Err(e) = self.svc.agent.send_on(&self.invitation_id, msg).await {
+            tracing::info!(
+                invitation = self.invitation_id,
+                "could not reach the wallet: {e:#}"
+            );
+        }
     }
 }
 
-/// Checks the proof in attachment `id` was made by `expected_did` (a did:key).
-fn check_proof(msg: &Message, from: &str, id: &str, expected_did: &str) -> Result<(), Stop> {
-    match proof::verify(msg, from, id) {
-        Ok(Some(kid)) if kid.split_once('#').map_or(kid.as_str(), |(d, _)| d) == expected_did => {
-            Ok(())
-        }
-        Ok(Some(kid)) => refuse(
+/// Whether a certificate can be renewed at `now`: once, while it is good.
+fn renewable(s: &State, serial: &str, now: i64) -> bool {
+    s.certificates
+        .get(serial)
+        .is_some_and(|old| old.revoked.is_none() && old.not_after > now)
+        && !s
+            .certificates
+            .values()
+            .any(|c| c.acked && c.renews.as_deref() == Some(serial))
+}
+
+fn key_reused(s: &State, key: &str, identifier: &str) -> bool {
+    s.certificates
+        .values()
+        .any(|c| c.key == key && c.identifier != identifier)
+}
+
+/// Revokes a certificate. Returns false if it was already revoked.
+fn revoke(s: &mut State, serial: &str, reason: &str) -> Result<bool> {
+    let known = ca::REASONS.contains(&reason);
+    let cert = s
+        .certificates
+        .get_mut(serial)
+        .ok_or_else(|| anyhow!("no certificate {serial}"))?;
+    if cert.revoked.is_some() {
+        return Ok(false);
+    }
+    cert.revoked = Some(Revocation {
+        at: now_secs(),
+        reason: if known { reason } else { "unspecified" }.into(),
+    });
+    s.crl_number += 1;
+    Ok(true)
+}
+
+/// The address in a participant's identifier, as it is certified.
+fn mailbox(identifier: &str) -> String {
+    identifier
+        .strip_prefix("mailto:")
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// Whether another code for `mailbox` must be a long one, or why it can't
+/// be sent now. One connection can't use up what another needs, short of
+/// the last limit.
+fn delivery_allowed(
+    deliveries: &[Delivery],
+    invitation: &str,
+    mailbox: &str,
+    now: i64,
+) -> Result<bool, String> {
+    let recent: Vec<&Delivery> = deliveries
+        .iter()
+        .filter(|d| d.mailbox == mailbox && d.at > now - DELIVERY_WINDOW)
+        .collect();
+    let ours: Vec<i64> = recent
+        .iter()
+        .filter(|d| d.invitation == invitation)
+        .map(|d| d.at)
+        .collect();
+    if ours.iter().any(|at| *at > now - DELIVERY_PAUSE) {
+        return Err("wait a minute before asking for another code".into());
+    }
+    if ours.len() >= CONNECTION_DELIVERIES || recent.len() >= MAILBOX_DELIVERIES {
+        return Err(
+            "no more codes can be sent now; try again in an hour, or enroll on the website".into(),
+        );
+    }
+    Ok(recent.len() >= SHORT_CODES)
+}
+
+fn count_delivery(
+    deliveries: &mut Vec<Delivery>,
+    invitation: &str,
+    mailbox: &str,
+    now: i64,
+) -> Result<bool, String> {
+    deliveries.retain(|d| d.at > now - DELIVERY_WINDOW);
+    let long = delivery_allowed(deliveries, invitation, mailbox, now)?;
+    deliveries.push(Delivery {
+        mailbox: mailbox.into(),
+        invitation: invitation.into(),
+        at: now,
+    });
+    Ok(long)
+}
+
+/// The person compares the CA and the key with what their wallet shows: a
+/// site that passes a request on to this CA can't make both match.
+fn code_email(email: &str, ca: &str, fingerprint: &str, code: &str) -> String {
+    format!(
+        "A wallet asked NotSSL for a CAWG certificate for {email}.\n\n\
+         Certificate authority: {ca}\n\
+         Key fingerprint: {fingerprint}\n\n\
+         Enter this code only in a wallet that shows the same certificate authority and the same key fingerprint:\n\n\
+         {code}\n\n\
+         It expires in 10 minutes. If your wallet shows anything else, or you didn't ask for this, ignore this email and don't give the code to anyone."
+    )
+}
+
+/// Checks the proof in attachment `id` was made by `expected_did` (a
+/// did:key). `required` are all the proofs the message must have.
+fn check_proof(
+    msg: &Message,
+    from: &str,
+    id: &str,
+    required: &[&str],
+    expected_did: &str,
+) -> Result<(), Stop> {
+    match proof::verify(msg, from, id, required) {
+        Ok(key) if key.did_key() == expected_did => Ok(()),
+        Ok(key) => refuse(
             problem::KEY_BINDING,
-            format!("the {id} is by {kid}, not {expected_did}"),
-        ),
-        Ok(None) => refuse(
-            problem::KEY_BINDING,
-            format!("a {id} attachment is required"),
+            format!("the {id} is by {}, not {expected_did}", key.did_key()),
         ),
         Err(e) => refuse(problem::KEY_BINDING, format!("{e:#}")),
     }
 }
 
 fn attachment_bytes(msg: &Message, id: &str) -> Option<Vec<u8>> {
-    STANDARD
-        .decode(msg.attachment(id)?.data["base64"].as_str()?)
-        .ok()
+    decode_base64(msg.attachment(id)?.data["base64"].as_str()?)
 }
 
-/// The fingerprint shown on the website and in the wallet: the first 8
-/// characters of the did:key after `z6Mk`.
+/// Attachments come in base64url or, from some agents, standard base64.
+pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let url = text.replace('+', "-").replace('/', "_");
+    B64URL.decode(url).ok()
+}
+
+/// The fingerprint shown on the website and in the wallet, of a did:key.
 pub fn fingerprint(did_key: &str) -> String {
-    did_key
-        .trim_start_matches("did:key:")
-        .trim_start_matches("z6Mk")
-        .chars()
-        .take(8)
-        .collect()
+    PublicKey::from_did_key(did_key)
+        .map(|key| key.fingerprint())
+        .unwrap_or_default()
 }
 
 pub fn valid_email(email: &str) -> bool {
@@ -996,6 +1323,24 @@ fn six_digits() -> String {
     format!("{:06}", rand::thread_rng().gen_range(0..1_000_000))
 }
 
+/// 128 random bits in base32: too many to guess, for a mailbox that already
+/// got its share of short codes.
+fn long_code() -> String {
+    const BASE32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    let bits = rand::random::<u128>();
+    // 26 digits of 5 bits, the last of them padded
+    (0..26)
+        .map(|n| {
+            let digit = if n < 25 {
+                bits >> (123 - 5 * n)
+            } else {
+                bits << 2
+            };
+            BASE32[(digit & 31) as usize] as char
+        })
+        .collect()
+}
+
 fn sha256(s: &str) -> String {
     B64URL.encode(Sha256::digest(s.as_bytes()))
 }
@@ -1008,4 +1353,41 @@ pub fn rfc3339(unix: i64) -> String {
                 .ok()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_deliveries_are_limited() {
+        let mut sent = vec![];
+        let mut send = |conn: &str, now| count_delivery(&mut sent, conn, "a@b.example", now);
+        // One connection: a minute apart, and three an hour
+        assert_eq!(send("one", 1000), Ok(false));
+        assert!(send("one", 1059).is_err());
+        assert_eq!(send("one", 1060), Ok(false));
+        assert_eq!(send("one", 1120), Ok(false));
+        assert!(send("one", 1180).is_err());
+        // Others still get codes, but long ones, up to ten in all
+        for n in 0..7 {
+            assert_eq!(send(&format!("other {n}"), 1200), Ok(true));
+        }
+        assert!(send("last", 1200).is_err());
+        assert_eq!(send("last", 1120 + DELIVERY_WINDOW), Ok(true));
+        assert_eq!(
+            count_delivery(&mut sent, "last", "c@d.example", 1200),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn long_codes_are_base32() {
+        let code = long_code();
+        assert_eq!(code.len(), 26);
+        assert!(code
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)));
+        assert_ne!(code, long_code());
+    }
 }

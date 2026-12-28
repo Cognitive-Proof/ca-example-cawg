@@ -142,12 +142,15 @@ The end-to-end tests cover:
 - an invitation used with another email;
 - email codes, with a retry;
 - refusing a key already certified for someone else;
-- renewal, with and without a valid prior proof, and the old certificate superseded;
+- renewal, with and without a valid prior proof, once per certificate, with the old one left valid;
 - revocation by the right and the wrong key, and the CRL;
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
 - the DID document and Discover Features;
+- retries: a lost answer is sent again, also after a restart, and nothing is issued, revoked, mailed or counted twice;
+- the limits on codes, the times and shape of messages, and a wallet that declines;
+- the protocol's own test vectors (`tests/vectors`);
 - restarts: open invitations still work, used and expired ones don't, and an interrupted enrollment starts over.
 
 ## Not implemented
@@ -155,6 +158,7 @@ The end-to-end tests cover:
 - The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
 - P-256 keys for people (`participant`). Only agents can have them.
 - OCSP. Revocation is CRL only.
+- Telling a wallet that the CA revoked its certificate. Wallets check the CRL.
 - Identity checks beyond an email (NotSSL's LOA2 flow adds payment and
   ID checks).
 

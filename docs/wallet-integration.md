@@ -65,9 +65,11 @@ and it must be **the email they verified on the site**.
 All types start `https://cawg.io/protocols/cawg-cert-enroll/1.0/`. The thread id (`thid`) is the
 `request`'s `id`.
 
+This is draft revision 3 of [the protocol](cawg-cert-enroll-1.0.md). The CA takes no earlier one.
+
 ```
 wallet → request     (pthid = invitation id; csr attachment)
-CA     → challenge   (nonce, method)
+CA     → challenge   (its DID, nonce, method; ca-proof attachment)
 wallet → response    (nonce [, code]; proof attachment [, prior-proof])
 CA     → status      (only for method enrollment: the fingerprint to show)
           … the person clicks "Yes, it matches" on the web page …
@@ -75,12 +77,22 @@ CA     → issue       (chain attachment)
 wallet → ack         (after checking the chain)
 ```
 
+**Every message** has `from`, exactly one `to`, and `created_time` and `expires_time` in integer
+Unix seconds. The request's `expires_time` ends the whole exchange: at most 24 hours after its
+`created_time`, or 7 days if it offers `enrollment`. No later message may expire after it. Body
+fields and attachments that aren't listed here are refused.
+
+**Retries.** If you miss an answer, connect again with the same DID and send the *same* message
+(same `id` and content). You get the same answer, and nothing happens twice. The CA keeps a finished
+exchange until 24 hours after it expires. Other content under a used `id` is refused.
+
 **request.** `pthid` = the invitation's `id`; it is required for web-enrollment invitations.
 ```json
 {
   "id": "req-1",
   "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/request",
   "from": "<wallet DID>", "to": ["<invitation DID>"], "pthid": "<invitation id>",
+  "created_time": 1800000000, "expires_time": 1800003600,
   "body": {
     "profile": "participant",
     "identifier": "mailto:pat@example.com",
@@ -100,12 +112,32 @@ wallet → ack         (after checking the chain)
   only `enrollment` is told to start at `/enroll`.
 - `renews` (optional): the serial of the certificate being renewed.
 
-**challenge.** Body: `{ "nonce": "…", "method": "enrollment" | "email-code" | "did-web" |
-"renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to": "<email>"` for `email-code`. The challenge
-lasts 15 minutes, or 55 minutes for `email-code`.
+**challenge.** Body: `{ "ca_did": "did:web:…", "nonce": "…", "method": "enrollment" | "email-code" |
+"did-web" | "renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to":
+"<email>"` for `email-code`. Its `expires_time` is when the `response` must have arrived: 15 minutes,
+or 10 for `email-code`.
+
+**Check the CA before anything else.** The `ca-proof` attachment is a proof (§6) by a key of the CA:
+1. Its statement matches the message, and the DID in its `kid` is `body.ca_did`, a `did:web`.
+2. Fetch that DID's document over HTTPS, without following redirects. Its `id` is the DID, and its
+   `assertionMethod` lists the `kid` with an Ed25519 key.
+3. The signature verifies with that key.
+
+If not, stop with `e.p.msg.cawg-cert-enroll.ca-unverified`. Then show the domain, and go on only if
+your wallet is set up to trust that CA or the person approves it. Keep `ca_did` with the certificate.
+
+**For `email-code`**, the email names the CA's domain and the fingerprint of the key it is for. Show
+both beside the code field, and have the person confirm that they match before you send the code. If
+they don't, somebody else is asking for a certificate with the person's address. A code is six digits,
+or 26 letters and digits when the mailbox got several within the hour. Send it without spaces, in
+uppercase. For another code send a new `request` on the same connection, at most one a minute and
+three an hour.
+
+**The fingerprint** is the first 16 bytes of the SHA-256 of the key's DER SubjectPublicKeyInfo, as
+uppercase hex in groups of four: `30ED 67B6 7DF0 ECD6 061A 4B3E 6D18 339B`.
 
 **response.** `thid` = the request's id. Body: `{ "nonce": "<from the challenge>" }`, plus
-`"code": "123456"` for `email-code`. It must carry a `proof` attachment by the key being
+`"code": "123456"` for `email-code`. Give each corrected response a new `id`. It must carry a `proof` attachment by the key being
 certified (§6). For a renewal it also needs a `prior-proof` by the old certificate's key.
 - **Wrong code:** a problem report with code `e.m.msg.cawg-cert-enroll.proofing-failed`
   (scope `m`). Send another `response` with the same nonce and a new code. After 5 wrong codes
@@ -113,10 +145,9 @@ certified (§6). For a renewal it also needs a `prior-proof` by the old certific
 - **did-web:** the CA fetches `https://<host>/.well-known/did.json` (http for localhost), and
   the key must be in its `assertionMethod`.
 
-**status** (web enrollment only). Body: `{ "state": "pending", "fingerprint": "izDoyZPb" }`. The
-fingerprint is the 8 characters after `did:key:z6Mk` in the wallet's key. The web page shows the
-same 8 characters. **Show it big** and tell the person to compare it with the page and confirm
-there. Then wait **up to 15 minutes** for `issue`.
+**status** (web enrollment only). Body: `{ "state": "pending", "fingerprint": "30ED 67B6 …" }`. The
+web page shows the same fingerprint. **Show the fingerprint of the key you hold**, and tell the person
+to compare it with the page and confirm there. Then wait for `issue` until the exchange ends.
 
 **issue.** Body: `{ "serial": "<hex>", "not_after": "<RFC 3339>", "assurance": "<policy OID>" }`.
 The attachment `{ "id": "chain", "media_type": "application/pem-certificate-chain", "data": {
@@ -127,11 +158,12 @@ The attachment `{ "id": "chain", "media_type": "application/pem-certificate-chai
 2. The leaf's key is the wallet's key.
 3. The leaf has `digitalSignature`, has EKU `documentSigning` (`1.3.6.1.5.5.7.3.36`), and is
    not a CA.
-4. The SAN matches: rfc822Name = the email for a participant; a URI equal to the service's
+4. `serial` is the leaf's, in lowercase hex without leading zeros. `not_after` is its end, as
+   `YYYY-MM-DDTHH:MM:SSZ`. `assurance` is one of its policies.
+5. The SAN matches: rfc822Name = the email for a participant; a URI equal to the service's
    origin for an agent.
 
-Then send `ack` with `thid` = the request's id and body `{ "serial": "<serial>" }`, within 5
-minutes. If the chain fails a check, send a problem report instead, with `pthid` = the request's
+Then send `ack` with `thid` = the request's id and body `{ "serial": "<serial>" }`. If the chain fails a check, send a problem report instead, with `pthid` = the request's
 id and body `{ "code": "e.p.msg.cawg-cert-enroll.chain-mismatch", "comment": "…" }`. The CA then
 revokes the certificate it just issued.
 
@@ -150,8 +182,10 @@ certified:
   "data": {
     "json": {
       "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/proof",
+      "revision": 3,
       "message": { "id": "resp-1", "type": "<message type>", "thid": "req-1",
-                   "from": "<wallet DID>", "to": ["<invitation DID>"] },
+                   "from": "<wallet DID>", "to": ["<invitation DID>"],
+                   "created_time": 1800000060, "expires_time": 1800003600 },
       "body_sha256": "<base64url(SHA-256(JCS(body)))>",
       "attachments_sha256": {}
     },
@@ -160,20 +194,24 @@ certified:
 }
 ```
 
-1. **The statement.** `message` copies the message's `id`, `type`, `thid` (`null` if it has
-   none, as in `revoke`), `from` and `to`. `to` is an **array**, as in the message.
+1. **The statement.** `message` copies the message's `id`, `type`, `from`, `to`, `created_time` and
+   `expires_time`, and `thid` and `pthid` exactly when the message has them (never `null`). `to` is
+   an **array**, as in the message.
 2. **`body_sha256`** is `base64url(SHA-256(JCS(body)))`, unpadded. JCS is RFC 8785 JSON
    canonicalization.
 3. **`attachments_sha256`** maps each non-proof attachment's id to
-   `base64url(SHA-256(JCS(attachment.data)))`. In practice `response` and `revoke` have no
-   other attachments, so this is `{}`.
+   `base64url(SHA-256(JCS(attachment.data)))`. `response` and `revoke` have no other attachments, so
+   this is `{}`.
 4. **The JWS** is compact with a detached payload:
-   - The header is `{"alg":"EdDSA","kid":"did:key:z6Mk…#z6Mk…"}`.
+   - The header is `{"alg":"EdDSA","kid":"did:key:z6Mk…#z6Mk…"}`. The `kid` is the whole key id.
    - The signing input is `base64url(header) + "." + base64url(JCS(statement))`.
    - The `jws` value is `base64url(header) + ".." + base64url(Ed25519 signature)`.
 5. **Renewal** adds a second attachment with id `prior-proof`. It holds the same statement,
    signed by the old key. Proof attachments are left out of the statement, so both sign the
    same thing.
+6. **The CA's `ca-proof`** has the same form. Its `kid` is a key of the CA's `did:web`.
+
+`tests/vectors` has whole signed messages to check an implementation with.
 
 Anything that changes the body, thread or addressing breaks the proof, so sign last.
 
@@ -183,13 +221,14 @@ Both use a **public** invitation.
 
 - **Renew:** an ordinary `request` with `"renews": "<old serial>"` and the **new** key and CSR.
   The challenge's method is `renewal` (no new identity check), and the `response` carries a
-  `proof` (new key) and a `prior-proof` (old key). After the `ack`, the old certificate is
-  revoked as `superseded`. Renewal needs the old certificate unexpired and unrevoked, and stops
+  `proof` (new key) and a `prior-proof` (old key). The old certificate stays valid until it
+  expires, so keep its key: grants made with it still work, and revoking them needs it. Each
+  certificate is renewed once. Renewal needs the old certificate unexpired and unrevoked, and stops
   two years after the identity was last checked.
 - **Revoke:** the first message on the connection is
   `…/revoke` with body `{ "serial": "…", "reason": "keyCompromise" | "superseded" | … }`,
   `pthid` = the invitation id, no `thid`, and a `proof` by the certificate's key. The CA answers
-  `…/ack` with body `{ "serial": "…", "status": "revoked" }`.
+  `…/ack` with body `{ "serial": "…" }`.
 
 ## 8. Problem codes
 
@@ -202,10 +241,11 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 | `unsupported-profile` | Bad `profile`, or an identifier in the wrong form. |
 | `key-reused` | This key is certified for another identity. |
 | `invalid-nonce`, `expired` | Wrong nonce, or too slow. |
-| `proofing-failed` | No code left to try, or the did:web doesn't list the key. |
-| `not-confirmed` | Nobody confirmed the fingerprint on the site within 15 minutes. |
-| `renewal-refused` | The certificate to renew is unknown, expired, revoked, or for another identity. |
-| `unexpected-message` | Out of order. |
+| `proofing-failed` | No try left, no more codes for now, or the did:web doesn't list the key. |
+| `not-confirmed` | Nobody confirmed the fingerprint on the site before the exchange ended. |
+| `renewal-refused` | The certificate to renew is unknown, expired, revoked, renewed before or for another identity, or a proof is wrong. |
+| `ca-unverified` | From the wallet: the challenge isn't provably by the CA it names. |
+| `unexpected-message` | Out of order, or with times, fields or attachments it can't have. |
 
 Each comes as a Report Problem 2.0 message, `{ "code", "comment" }`, with `pthid` = the request
 id. Show the person the `comment`.

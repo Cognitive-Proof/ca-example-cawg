@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use ed25519_dalek::{Signer as _, Verifier as _};
 use p256::elliptic_curve::sec1::ToEncodedPoint as _;
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 
 use crate::didcomm::keys::{multibase, ED25519_PUB};
 
@@ -87,23 +88,54 @@ impl PublicKey {
         }
     }
 
+    /// The key's DER SubjectPublicKeyInfo.
+    pub fn spki_der(&self) -> Vec<u8> {
+        // SEQUENCE { AlgorithmIdentifier, BIT STRING } up to the key's bytes
+        const ED25519: &[u8] = &[
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        const P256: &[u8] = &[
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+        ];
+        let prefix = match self {
+            Self::Ed25519(_) => ED25519,
+            Self::P256(_) => P256,
+        };
+        [prefix, &self.spki_bytes()].concat()
+    }
+
+    /// What a person compares between the CA and the wallet: the first 16
+    /// bytes of the SHA-256 of [`Self::spki_der`], in hex groups of four.
+    pub fn fingerprint(&self) -> String {
+        let digest = Sha256::digest(self.spki_der());
+        let groups: Vec<String> = digest[..16]
+            .chunks(2)
+            .map(|pair| format!("{:02X}{:02X}", pair[0], pair[1]))
+            .collect();
+        groups.join(" ")
+    }
+
+    /// From an Ed25519 or P-256 public JWK.
+    pub fn from_jwk(jwk: &Value) -> Result<Self> {
+        let coordinate = |name: &str| -> Result<[u8; 32]> {
+            B64URL
+                .decode(jwk[name].as_str().unwrap_or_default())?
+                .try_into()
+                .map_err(|_| anyhow!("bad {name} in the JWK"))
+        };
+        match (jwk["kty"].as_str(), jwk["crv"].as_str()) {
+            (Some("OKP"), Some("Ed25519")) => Ok(Self::Ed25519(coordinate("x")?)),
+            (Some("EC"), Some("P-256")) => {
+                Self::p256_from_sec1(&[&[4][..], &coordinate("x")?, &coordinate("y")?].concat())
+            }
+            _ => bail!("not an Ed25519 or P-256 JWK"),
+        }
+    }
+
     /// Whether `jwk` is this public key.
     pub fn matches_jwk(&self, jwk: &Value) -> bool {
-        match self {
-            Self::Ed25519(key) => {
-                jwk["crv"] == "Ed25519" && jwk["x"].as_str() == Some(&B64URL.encode(key))
-            }
-            Self::P256(key) => {
-                let point = key.to_encoded_point(false);
-                let is = |field: &str, coordinate: Option<&p256::FieldBytes>| {
-                    coordinate.is_some_and(|c| jwk[field].as_str() == Some(&B64URL.encode(c)))
-                };
-                jwk["kty"] == "EC"
-                    && jwk["crv"] == "P-256"
-                    && is("x", point.x())
-                    && is("y", point.y())
-            }
-        }
+        Self::from_jwk(jwk).is_ok_and(|key| key == *self)
     }
 
     /// Checks a JWS signature (EdDSA, or ES256 as r || s) over `input`.

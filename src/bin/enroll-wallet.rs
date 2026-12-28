@@ -2,7 +2,7 @@
 //! applicant's side of CAWG Certificate Enrollment 1.0 over DIDComm v2.
 //!
 //! ```text
-//! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+//! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
 //! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
 //! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
 //! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
@@ -20,26 +20,49 @@ use async_trait::async_trait;
 use ca_example_cawg::{
     didcomm::{signing::PublicKey, web},
     protocol::{Method, Profile},
-    wallet::{self, EnrollRequest, KeyType, Prompt},
+    wallet::{self, CodeRequest, EnrollRequest, KeyType, Prompt},
 };
 use serde_json::json;
 
 struct Terminal;
 
+async fn ask(question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    })
+    .await??;
+    Ok(line.trim().to_string())
+}
+
+async fn confirm(question: &str) -> Result<bool> {
+    let answer = ask(&format!("{question} [y/N] ")).await?.to_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
 #[async_trait]
 impl Prompt for Terminal {
-    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String> {
+    async fn approve_ca(&mut self, domain: &str) -> Result<bool> {
+        println!("  The certificate authority is {domain}.");
+        confirm("Do you want a certificate from it?").await
+    }
+
+    async fn code(&mut self, request: &CodeRequest, retry: Option<&str>) -> Result<String> {
         if let Some(why) = retry {
             println!("  ✗ {why}");
+        } else {
+            println!();
+            println!("  A code was sent to {}.", request.sent_to);
+            println!("  Certificate authority:  {}", request.ca);
+            println!("  Key fingerprint:        {}", request.fingerprint);
+            println!();
+            if !confirm("Does the email show exactly these two?").await? {
+                bail!("the code is for another key or authority: don't give it to anyone");
+            }
         }
-        print!("Enter the code NotSSL sent to {sent_to}: ");
-        std::io::stdout().flush()?;
-        let line = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).map(|_| line)
-        })
-        .await??;
-        Ok(line.trim().to_string())
+        ask("Enter the code: ").await
     }
 
     fn fingerprint(&mut self, fingerprint: &str) {
@@ -106,6 +129,7 @@ async fn main() -> Result<()> {
                 proofing,
                 renews: old.as_ref().map(|(s, k)| (s.as_str(), k.as_ref())),
                 accepted_roots: get("root").map(|r| vec![r]),
+                trusted_cas: get("ca").into_iter().collect(),
             };
             let cert = wallet::enroll(request, &mut Terminal).await?;
             std::fs::create_dir_all(&out)?;
@@ -180,7 +204,7 @@ fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+  enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
   enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
   enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
   enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]

@@ -14,7 +14,7 @@ use ca_example_cawg::{
     http::{build, Config},
     mail::Resend,
     protocol::{problem, Method, Profile},
-    wallet::{self, Certificate, EnrollRequest, Problem, Prompt},
+    wallet::{self, Certificate, CodeRequest, EnrollRequest, Problem, Prompt},
     x509,
 };
 use ed25519_dalek::SigningKey;
@@ -162,10 +162,9 @@ impl Ca {
             .to_string()
     }
 
-    /// The 6-digit code in the latest email to `to`.
-    async fn latest_code(&self, to: &str) -> String {
+    async fn latest_email(&self, to: &str) -> String {
         let outbox = self.get("/api/outbox").await;
-        let body = outbox
+        outbox
             .as_array()
             .unwrap()
             .iter()
@@ -173,9 +172,15 @@ impl Ca {
             .expect("an email")["body"]
             .as_str()
             .unwrap()
-            .to_string();
-        body.split(|c: char| !c.is_ascii_digit())
-            .find(|w| w.len() == 6)
+            .to_string()
+    }
+
+    /// The code in the latest email to `to`.
+    async fn latest_code(&self, to: &str) -> String {
+        let body = self.latest_email(to).await;
+        let long = |w: &&str| w.len() == 26 && !w.contains(|c: char| c.is_ascii_lowercase());
+        body.split(|c: char| !c.is_ascii_alphanumeric())
+            .find(|w| (w.len() == 6 && w.bytes().all(|b| b.is_ascii_digit())) || long(w))
             .expect("a code")
             .to_string()
     }
@@ -243,11 +248,20 @@ struct TestPrompt {
 
 #[async_trait]
 impl Prompt for TestPrompt {
-    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String> {
+    async fn approve_ca(&mut self, domain: &str) -> Result<bool> {
+        Ok(self.ca.origin.ends_with(domain))
+    }
+
+    async fn code(&mut self, request: &CodeRequest, retry: Option<&str>) -> Result<String> {
         if let Some(why) = retry {
             self.retries.push(why.to_string());
         }
-        let code = self.ca.latest_code(sent_to).await;
+        // What the person checks
+        let email = self.ca.latest_email(&request.sent_to).await;
+        if !email.contains(&request.ca) || !email.contains(&request.fingerprint) {
+            anyhow::bail!("the email is about another key");
+        }
+        let code = self.ca.latest_code(&request.sent_to).await;
         if self.wrong_first && self.retries.is_empty() {
             return Ok(if code == "000000" {
                 "111111".into()
@@ -292,6 +306,7 @@ fn participant<'a>(
         proofing: vec![Method::Enrollment, Method::EmailCode],
         renews: None,
         accepted_roots: roots,
+        trusted_cas: vec![],
     }
 }
 
@@ -516,7 +531,7 @@ async fn email_code_renewal_and_revocation() {
     forged.renews = Some((&cert.serial, &stranger));
     assert_eq!(
         problem_code(&wallet::enroll(forged, &mut prompt(&ca)).await.unwrap_err()),
-        problem::KEY_BINDING
+        problem::RENEWAL_REFUSED
     );
 
     let url = ca.public_invitation().await;
@@ -534,9 +549,20 @@ async fn email_code_renewal_and_revocation() {
         vec![policy::EMAIL_CODE],
         "a renewal keeps the original assurance"
     );
-    let old = ca.until(&cert.serial, |c| c["revoked"].is_object()).await;
-    assert_eq!(old["revoked"]["reason"], "superseded");
-    assert!(ca.crl_serials().await.contains(&cert.serial));
+    // The old certificate stays good, so grants made with it do too
+    ca.until(&renewed.serial, |c| c["acked"] == true).await;
+    assert!(ca.certificate(&cert.serial).await["revoked"].is_null());
+    assert!(!ca.crl_serials().await.contains(&cert.serial));
+
+    // But it is renewed once: the next renewal is of the new one
+    let url = ca.public_invitation().await;
+    let third = new_key();
+    let mut twice = participant(&url, "mailto:sam@example.com", &third, None);
+    twice.renews = Some((&cert.serial, &key));
+    assert_eq!(
+        problem_code(&wallet::enroll(twice, &mut prompt(&ca)).await.unwrap_err()),
+        problem::RENEWAL_REFUSED
+    );
 
     // Revoking needs the certificate's own key.
     let url = ca.public_invitation().await;
@@ -619,6 +645,7 @@ async fn an_agent_is_certified_for_the_key_its_did_web_lists() {
         proofing: vec![Method::DidWeb],
         renews: None,
         accepted_roots: None,
+        trusted_cas: vec![],
     };
     let key: &'static SigningKey = Box::leak(Box::new(key));
     let url: &'static str = Box::leak(ca.public_invitation().await.into_boxed_str());
@@ -666,6 +693,7 @@ fn agent<'a>(url: &'a str, did: &'a str, key: &'a dyn WalletKey) -> EnrollReques
         proofing: vec![Method::DidWeb],
         renews: None,
         accepted_roots: None,
+        trusted_cas: vec![],
     }
 }
 
@@ -749,7 +777,7 @@ async fn an_agent_is_certified_for_a_p256_jwk_and_renews() {
     let stranger = p256_key();
     forged.renews = Some((&cert.serial, &stranger));
     let err = wallet::enroll(forged, &mut prompt(&ca)).await.unwrap_err();
-    assert_eq!(problem_code(&err), problem::KEY_BINDING);
+    assert_eq!(problem_code(&err), problem::RENEWAL_REFUSED);
 
     let url = ca.public_invitation().await;
     let mut renew = agent(&url, &did, &new);
@@ -1069,4 +1097,311 @@ async fn an_enrollment_interrupted_by_a_restart_starts_over() {
     let ca = Arc::new(ca);
     let url = ca.enrollment_invitation(&id).await;
     enroll_and_confirm(&ca, &id, &url, "pat@example.com").await;
+}
+
+/// A wallet's side by hand, for what the wallet library never does.
+mod by_hand {
+    use super::*;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ca_example_cawg::{
+        didcomm::{
+            client::{WalletClient, WsSession},
+            proof::{self, PROOF},
+        },
+        protocol::{ACK, CHALLENGE, DECLINE, ISSUE, PROBLEM_REPORT, REQUEST, RESPONSE, REVOKE},
+        wallet::csr_der,
+    };
+    use owt_didcomm::{Attachment, Message};
+
+    struct Hand {
+        ca: Arc<Ca>,
+        client: WalletClient,
+        url: String,
+        key: SigningKey,
+    }
+
+    impl Hand {
+        async fn new(ca: &Arc<Ca>) -> Self {
+            Self {
+                ca: ca.clone(),
+                client: WalletClient::new(),
+                url: ca.public_invitation().await,
+                key: new_key(),
+            }
+        }
+
+        async fn connect(&self) -> WsSession {
+            let inviter = self.client.accept(&self.url).unwrap();
+            self.client.connect(&inviter).await.unwrap()
+        }
+
+        fn request(&self, ws: &mut WsSession, email: &str) -> Message {
+            let body = json!({
+                "profile": "participant",
+                "identifier": format!("mailto:{email}"),
+                "key": self.key.public().did_key(),
+                "proofing": ["email-code"],
+            });
+            let csr = csr_der(&self.key, email).unwrap();
+            // As DIDComm has it, not as the wallet library sends it
+            let mut csr = Attachment::base64("csr", &csr);
+            csr.data = json!({ "base64": URL_SAFE_NO_PAD.encode(csr_bytes(&csr)) });
+            ws.message(REQUEST, body, None).attach(csr)
+        }
+
+        async fn response(&self, ws: &mut WsSession, challenge: &Message, email: &str) -> Message {
+            let code = self.ca.latest_code(email).await;
+            self.answer(ws, challenge, &code)
+        }
+
+        fn answer(&self, ws: &mut WsSession, challenge: &Message, code: &str) -> Message {
+            let body = json!({ "nonce": challenge.body["nonce"], "code": code });
+            let mut msg = ws.message(RESPONSE, body, challenge.thid.as_deref());
+            proof::attach(&mut msg, &[(PROOF, &self.key)]).unwrap();
+            msg
+        }
+    }
+
+    fn csr_bytes(csr: &Attachment) -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(csr.data["base64"].as_str().unwrap())
+            .unwrap()
+    }
+
+    async fn ask(ws: &mut WsSession, msg: &Message) -> Message {
+        ws.send(msg.clone(), &[]).await.unwrap();
+        ws.recv_within(10).await.unwrap()
+    }
+
+    fn code_of(msg: &Message) -> &str {
+        assert_eq!(msg.type_, PROBLEM_REPORT, "{}", msg.body);
+        msg.body["code"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_lost_certificate_is_sent_again_and_not_issued_again() {
+        let mut ca = Ca::start().await;
+        let shared = Arc::new(ca);
+        let hand = Hand::new(&shared).await;
+        let email = "pat@example.com";
+        let mut ws = hand.connect().await;
+        let request = hand.request(&mut ws, email);
+        let challenge = ask(&mut ws, &request).await;
+        assert_eq!(challenge.type_, CHALLENGE);
+
+        // The request again: the same challenge, and no second email
+        assert_eq!(ask(&mut ws, &request).await.id, challenge.id);
+        let outbox = shared.get("/api/outbox").await;
+        assert_eq!(outbox.as_array().unwrap().len(), 1);
+
+        let response = hand.response(&mut ws, &challenge, email).await;
+        let issue = ask(&mut ws, &response).await;
+        assert_eq!(issue.type_, ISSUE);
+        drop(ws);
+        let mut ws = hand.connect().await;
+        assert_eq!(ask(&mut ws, &response).await, issue);
+
+        // The same id with other content isn't a retry
+        let mut changed = response.clone();
+        changed.body["code"] = json!("000000");
+        assert_eq!(code_of(&ask(&mut ws, &changed).await), problem::UNEXPECTED);
+        drop(ws);
+
+        // Also after a restart, and then the certificate can be accepted
+        let (client, key, url) = (hand.client.clone(), hand.key.clone(), hand.url.clone());
+        drop(hand);
+        ca = Arc::into_inner(shared).unwrap();
+        ca.restart(|_| {}).await;
+        let ca = Arc::new(ca);
+        let hand = Hand {
+            ca: ca.clone(),
+            client,
+            url,
+            key,
+        };
+        let mut ws = hand.connect().await;
+        assert_eq!(ask(&mut ws, &response).await, issue);
+        let certs = ca.get("/api/certificates").await;
+        assert_eq!(certs.as_array().unwrap().len(), 1);
+
+        let serial = issue.body["serial"].as_str().unwrap();
+        // Of an exchange that isn't this one
+        ws.message(REQUEST, json!({}), None);
+        let mut ack = ws.message(ACK, json!({ "serial": serial }), Some("other"));
+        let refused = ask(&mut ws, &ack).await;
+        assert_eq!(code_of(&refused), problem::UNEXPECTED);
+        ack.id = "ack".into();
+        ack.thid = Some(request.id.clone());
+        ws.send(ack, &[]).await.unwrap();
+        ca.until(serial, |c| c["acked"] == true).await;
+    }
+
+    #[tokio::test]
+    async fn a_revocation_is_acknowledged_with_only_the_serial_also_when_retried() {
+        let ca = Arc::new(Ca::start().await);
+        let key = new_key();
+        let url = ca.public_invitation().await;
+        let cert = wallet::enroll(
+            participant(&url, "mailto:pat@example.com", &key, None),
+            &mut prompt(&ca),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cert.ca_did, web::did_from_origin(&ca.origin));
+
+        let hand = Hand::new(&ca).await;
+        let mut ws = hand.connect().await;
+        let mut revoke = ws.message(REVOKE, json!({ "serial": cert.serial }), None);
+        proof::attach(&mut revoke, &[(PROOF, &key)]).unwrap();
+        let ack = ask(&mut ws, &revoke).await;
+        assert_eq!(ack.type_, ACK);
+        assert_eq!(ack.body, json!({ "serial": cert.serial }));
+        assert_eq!(ask(&mut ws, &revoke).await, ack);
+
+        // An unknown serial gets the same answer as another wallet's
+        let refusal = |serial: String| {
+            let ca = ca.clone();
+            async move {
+                let hand = Hand::new(&ca).await;
+                let mut ws = hand.connect().await;
+                let mut msg = ws.message(REVOKE, json!({ "serial": serial }), None);
+                proof::attach(&mut msg, &[(PROOF, &hand.key)]).unwrap();
+                ask(&mut ws, &msg).await.body
+            }
+        };
+        let unknown = refusal("1234".into()).await;
+        assert_eq!(unknown["code"], problem::KEY_BINDING);
+        assert_eq!(unknown, refusal(cert.serial.clone()).await);
+    }
+
+    #[tokio::test]
+    async fn another_code_needs_a_minute_and_leaves_the_last_one_good() {
+        let ca = Arc::new(Ca::start().await);
+        let hand = Hand::new(&ca).await;
+        let email = "pat@example.com";
+        let mut ws = hand.connect().await;
+        let request = hand.request(&mut ws, email);
+        let challenge = ask(&mut ws, &request).await;
+        let again = hand.request(&mut ws, email);
+        assert_eq!(
+            code_of(&ask(&mut ws, &again).await),
+            problem::PROOFING_FAILED
+        );
+
+        // Another connection's code doesn't replace this one's
+        let code = ca.latest_code(email).await;
+        let other = Hand::new(&ca).await;
+        let mut theirs = other.connect().await;
+        let request = other.request(&mut theirs, email);
+        assert_eq!(ask(&mut theirs, &request).await.type_, CHALLENGE);
+        let response = hand.answer(&mut ws, &challenge, &code);
+        assert_eq!(ask(&mut ws, &response).await.type_, ISSUE);
+    }
+
+    #[tokio::test]
+    async fn the_fourth_code_for_a_mailbox_is_long_and_works() {
+        let ca = Arc::new(Ca::start().await);
+        for _ in 0..3 {
+            let hand = Hand::new(&ca).await;
+            let mut ws = hand.connect().await;
+            let request = hand.request(&mut ws, "pat@example.com");
+            ask(&mut ws, &request).await;
+            assert_eq!(ca.latest_code("pat@example.com").await.len(), 6);
+        }
+        let url = ca.public_invitation().await;
+        wallet::enroll(
+            participant(&url, "mailto:pat@example.com", &new_key(), None),
+            &mut prompt(&ca),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ca.latest_code("pat@example.com").await.len(), 26);
+    }
+
+    #[tokio::test]
+    async fn five_wrong_codes_end_the_exchange() {
+        let ca = Arc::new(Ca::start().await);
+        let hand = Hand::new(&ca).await;
+        let mut ws = hand.connect().await;
+        let request = hand.request(&mut ws, "pat@example.com");
+        let challenge = ask(&mut ws, &request).await;
+        for n in 1..=5 {
+            let wrong = hand.answer(&mut ws, &challenge, "wrong");
+            let refused = ask(&mut ws, &wrong).await;
+            let expected = if n < 5 {
+                problem::WRONG_CODE
+            } else {
+                problem::PROOFING_FAILED
+            };
+            assert_eq!(code_of(&refused), expected, "try {n}");
+            if n < 4 {
+                // A retry of a wrong one isn't another try
+                assert_eq!(ask(&mut ws, &wrong).await, refused);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_that_break_the_rules_are_refused() {
+        let ca = Arc::new(Ca::start().await);
+        type Change = (&'static str, fn(&mut Message));
+        let changes: [Change; 6] = [
+            (problem::EXPIRED, |m| m.expires_time = Some(1)),
+            (problem::UNEXPECTED, |m| m.expires_time = None),
+            (problem::UNEXPECTED, |m| {
+                m.expires_time = m.created_time.map(|t| t + 24 * 60 * 60 + 1)
+            }),
+            (problem::UNEXPECTED, |m| {
+                m.created_time = m.created_time.map(|t| t + 120)
+            }),
+            (problem::UNEXPECTED, |m| m.pthid = Some("other".into())),
+            (problem::UNEXPECTED, |m| m.body["extra"] = json!(1)),
+        ];
+        for (n, (code, change)) in changes.into_iter().enumerate() {
+            let hand = Hand::new(&ca).await;
+            let mut ws = hand.connect().await;
+            let mut request = hand.request(&mut ws, "pat@example.com");
+            change(&mut request);
+            assert_eq!(code_of(&ask(&mut ws, &request).await), code, "change {n}");
+        }
+        assert_eq!(ca.get("/api/outbox").await, json!([]));
+    }
+
+    struct Wary;
+
+    #[async_trait]
+    impl Prompt for Wary {
+        async fn approve_ca(&mut self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        async fn code(&mut self, _: &CodeRequest, _: Option<&str>) -> Result<String> {
+            panic!("the CA wasn't approved")
+        }
+        fn fingerprint(&mut self, _: &str) {}
+    }
+
+    #[tokio::test]
+    async fn a_ca_the_person_does_not_approve_gets_a_decline() {
+        let ca = Arc::new(Ca::start().await);
+        let id = ca.verified_enrollment("pat@example.com").await;
+        let url = ca.enrollment_invitation(&id).await;
+        let key = new_key();
+        let refused = wallet::enroll(
+            participant(&url, "mailto:pat@example.com", &key, None),
+            &mut Wary,
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.to_string().contains("not enrolling"), "{refused:#}");
+        let path = format!("/api/enrollments/{id}");
+        for _ in 0..50 {
+            let page = ca.get(&path).await;
+            if page["error"] == "the wallet declined" {
+                assert_eq!(page["step"], "connect");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the CA didn't take the {DECLINE}");
+    }
 }

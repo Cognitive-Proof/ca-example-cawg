@@ -1,5 +1,10 @@
-//! did:web addresses: where a service's document is, and its origin. The CA
-//! fetches an applicant's itself ([`crate::enroll`]).
+//! did:web: where a service's document is, fetching it, and the keys it
+//! speaks with. The CA checks an agent's document, and a wallet the CA's.
+
+use anyhow::{anyhow, bail, Context as _, Result};
+use serde_json::Value;
+
+use crate::didcomm::signing::PublicKey;
 
 pub use owt_didcomm::did::web::did_web_of as did_from_origin;
 
@@ -11,7 +16,17 @@ pub fn did_json_url(did: &str) -> Option<String> {
     let mut parts = rest.split(':');
     let host = parts.next()?.replace("%3A", ":");
     let path: Vec<&str> = parts.collect();
-    let scheme = if host.starts_with("localhost") || host.starts_with("127.0.0.1") {
+    if host.is_empty() || host.contains(['/', '?', '#', '@', '%', '\\']) {
+        return None;
+    }
+    if path
+        .iter()
+        .any(|p| p.is_empty() || p.contains(['/', '?', '#', '\\']) || *p == "..")
+    {
+        return None;
+    }
+    let name = host.split_once(':').map_or(host.as_str(), |(name, _)| name);
+    let scheme = if name == "localhost" || name == "127.0.0.1" {
         "http"
     } else {
         "https"
@@ -28,6 +43,95 @@ pub fn origin_of(did: &str) -> Option<String> {
     let url = did_json_url(did)?;
     let (scheme, rest) = url.split_once("://")?;
     Some(format!("{scheme}://{}", rest.split('/').next()?))
+}
+
+/// The host a person is shown for a did:web, with its port and path if it
+/// has them.
+pub fn shown_host(did: &str) -> String {
+    let rest = did.strip_prefix("did:web:").unwrap_or(did);
+    let mut parts = rest.split(':');
+    let host = parts.next().unwrap_or_default().replace("%3A", ":");
+    parts.fold(host, |shown, part| format!("{shown}/{part}"))
+}
+
+/// A client for DID documents: they must come from the DID's own host, so
+/// it follows no redirect.
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("HTTP client")
+}
+
+/// Fetches the document of a did:web, and checks that it is that DID's.
+pub async fn document(http: &reqwest::Client, did: &str) -> Result<Value> {
+    let url = did_json_url(did).ok_or_else(|| anyhow!("not a did:web: {did}"))?;
+    let response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("fetch {url}"))?;
+    if !response.status().is_success() {
+        bail!("{url} answered {}", response.status());
+    }
+    let doc: Value = response
+        .json()
+        .await
+        .with_context(|| format!("{url} is not a DID document"))?;
+    if doc["id"] != did {
+        bail!("{url} is the document of {}, not {did}", doc["id"]);
+    }
+    Ok(doc)
+}
+
+/// The keys `doc` lists under `assertionMethod`, by reference or embedded,
+/// with their absolute ids.
+pub fn assertion_keys(doc: &Value) -> Vec<(String, PublicKey)> {
+    let did = doc["id"].as_str().unwrap_or_default();
+    let absolute = |id: &str| {
+        if id.starts_with('#') {
+            format!("{did}{id}")
+        } else {
+            id.to_string()
+        }
+    };
+    let read = |method: &Value| {
+        let id = absolute(method["id"].as_str()?);
+        let key = match method["publicKeyMultibase"].as_str() {
+            Some(multibase) => PublicKey::from_multibase(multibase),
+            None => PublicKey::from_jwk(&method["publicKeyJwk"]),
+        };
+        Some((id, key.ok()?))
+    };
+    let methods = doc["verificationMethod"].as_array();
+    let listed = doc["assertionMethod"].as_array();
+    listed
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            Value::String(id) if id.starts_with("did:key:") => {
+                Some((id.clone(), PublicKey::from_did_key(id).ok()?))
+            }
+            Value::String(id) => methods
+                .into_iter()
+                .flatten()
+                .find(|m| {
+                    m["id"]
+                        .as_str()
+                        .is_some_and(|mid| absolute(mid) == absolute(id))
+                })
+                .and_then(read),
+            Value::Object(_) => read(entry),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The key `doc` lists under `assertionMethod` as `kid`.
+pub fn assertion_key(doc: &Value, kid: &str) -> Option<PublicKey> {
+    let mut keys = assertion_keys(doc).into_iter();
+    keys.find(|(id, _)| id == kid).map(|(_, key)| key)
 }
 
 #[cfg(test)]
@@ -59,6 +163,18 @@ mod tests {
         assert_eq!(
             origin_of("did:web:example.com:a").unwrap(),
             "https://example.com"
+        );
+        // Only localhost itself goes without TLS
+        assert_eq!(
+            did_json_url("did:web:localhost.example.com").unwrap(),
+            "https://localhost.example.com/.well-known/did.json"
+        );
+        for bad in ["did:web:", "did:web:a%2Fb", "did:web:a:..:b", "did:web:u@h"] {
+            assert_eq!(did_json_url(bad), None, "{bad}");
+        }
+        assert_eq!(
+            shown_host("did:web:example.com%3A8443:a"),
+            "example.com:8443/a"
         );
     }
 }

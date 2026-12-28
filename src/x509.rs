@@ -24,7 +24,7 @@ pub const EKU_EMAIL_PROTECTION: &str = "1.3.6.1.5.5.7.3.4";
 /// What the CA and the wallet check in a leaf certificate.
 #[derive(Debug, Clone)]
 pub struct LeafInfo {
-    /// Lowercase hex, no leading zero bytes stripped.
+    /// Lowercase hex without leading zeros.
     pub serial: String,
     pub key: PublicKey,
     pub emails: Vec<String>,
@@ -87,7 +87,7 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|e| anyhow!("certificate: {e}"))?;
     let key = public_key(cert.public_key()).context("certificate")?;
     let mut info = LeafInfo {
-        serial: hex(cert.raw_serial()),
+        serial: hex(cert.raw_serial()).trim_start_matches('0').to_string(),
         key,
         emails: vec![],
         uris: vec![],
