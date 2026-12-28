@@ -197,9 +197,9 @@ impl Ca {
     }
 
     /// A CRL listing `revoked` (serial hex, unix time, RFC 5280 reason
-    /// name), valid for a day.
+    /// name), valid for a day from its date, which is a minute ago.
     pub fn crl(&self, number: u64, revoked: &[(String, i64, String)]) -> Result<Vec<u8>> {
-        let now = OffsetDateTime::now_utc();
+        let this_update = OffsetDateTime::now_utc() - CRL_CLOCK_ALLOWANCE;
         let revoked_certs = revoked
             .iter()
             .map(|(serial, at, reason)| {
@@ -212,8 +212,8 @@ impl Ca {
             })
             .collect::<Result<Vec<_>>>()?;
         let params = CertificateRevocationListParams {
-            this_update: now,
-            next_update: now + Duration::days(1),
+            this_update,
+            next_update: this_update + Duration::days(1),
             crl_number: SerialNumber::from(number),
             issuing_distribution_point: None,
             revoked_certs,
@@ -222,6 +222,11 @@ impl Ca {
         Ok(params.signed_by(&self.issuer)?.der().to_vec())
     }
 }
+
+/// How far back a CRL is dated. Wallets and services refuse one from the
+/// future, so without this a device whose clock is a little slow could not
+/// sign off. It is the allowance the protocols make for clocks.
+const CRL_CLOCK_ALLOWANCE: Duration = Duration::seconds(60);
 
 /// RFC 5280 reason names accepted in `revoke`.
 pub const REASONS: [&str; 6] = [
@@ -362,6 +367,15 @@ mod tests {
                     .raw_serial()
             ),
             issued.serial
+        );
+        // Usable on a device whose clock is almost a minute slow, and for no
+        // more than the day that wallets accept.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let this_update = parsed.last_update().timestamp();
+        assert!((59..=70).contains(&(now - this_update)));
+        assert_eq!(
+            parsed.next_update().unwrap().timestamp() - this_update,
+            86_400
         );
 
         // A second start reuses the same root.
