@@ -13,6 +13,7 @@
 
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -20,7 +21,8 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use owt_agent::{
     protocols::{problem_report, PROBLEM_REPORT, REPORT_PROBLEM_PROTOCOL},
-    AgentConfig, AgentEvent, Hooks, Invitation, Outcome, PeerMethod, Protocol,
+    records::canonical_did,
+    AgentConfig, AgentEvent, Hooks, Invitation, Outcome, OwnDid, PeerMethod, Protocol,
 };
 use owt_didcomm::{
     did::web::{did_web_of, WebDid},
@@ -30,7 +32,10 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::{
-    didcomm::keys::KeyPair,
+    didcomm::{
+        keys::KeyPair,
+        open::{OpenInvitation, OpenInvitations},
+    },
     protocol::{self, PIURI},
 };
 
@@ -44,6 +49,10 @@ pub struct Inbound {
 /// A new connection's handle for its handler.
 pub struct Pending {
     pub invitation: Invitation,
+    /// When it stops waiting for a wallet.
+    pub expires: i64,
+    /// The web enrollment it is bound to; none for a public invitation.
+    pub enrollment: Option<String>,
     pub inbox: mpsc::UnboundedReceiver<Inbound>,
 }
 
@@ -55,18 +64,28 @@ struct Enrollment {
 }
 
 /// The enrollments under way, by invitation id.
-#[derive(Default)]
-struct Enrollments(Mutex<HashMap<String, Enrollment>>);
+struct Enrollments {
+    running: Mutex<HashMap<String, Enrollment>>,
+    /// Those of them that no wallet took yet, on disk.
+    open: OpenInvitations,
+}
 
 impl Hooks for Enrollments {
     fn event(&self, event: &AgentEvent) {
         if let AgentEvent::ConnectionCreated { connection } = event {
-            let mut enrollments = self.0.lock().unwrap();
-            if let Some(e) = enrollments
-                .values_mut()
-                .find(|e| e.our_did == connection.our_did)
-            {
-                e.connection = Some(connection.id.clone());
+            let taken = {
+                let mut running = self.running.lock().unwrap();
+                running
+                    .iter_mut()
+                    .find(|(_, e)| e.our_did == connection.our_did)
+                    .map(|(id, e)| {
+                        e.connection = Some(connection.id.clone());
+                        id.clone()
+                    })
+            };
+            // From here on it is this wallet's only, also after a restart
+            if let Some(id) = taken {
+                self.open.remove(&id);
             }
         }
     }
@@ -93,7 +112,7 @@ impl Protocol for EnrollProtocol {
     ) -> owt_agent::Result<Outcome> {
         let message = &inbound.message;
         let delivered = {
-            let enrollments = self.0 .0.lock().unwrap();
+            let enrollments = self.0.running.lock().unwrap();
             enrollments
                 .values()
                 .find(|e| e.connection.as_ref() == Some(&inbound.connection_id))
@@ -124,10 +143,19 @@ pub struct Agent {
 impl Agent {
     /// `service_keys` are the CA's did:web keys, and `ca_service` the
     /// `serviceEndpoint` of its `CawgCertificateAuthority` service, which
-    /// names the roots it issues under.
-    pub fn new(origin: &str, service_keys: &KeyPair, ca_service: Value) -> Result<Self> {
+    /// names the roots it issues under. Open invitations are kept in
+    /// `data_dir`.
+    pub fn new(
+        origin: &str,
+        service_keys: &KeyPair,
+        ca_service: Value,
+        data_dir: &Path,
+    ) -> Result<Self> {
         let origin = origin.trim_end_matches('/');
-        let enrollments = Arc::new(Enrollments::default());
+        let enrollments = Arc::new(Enrollments {
+            running: Mutex::default(),
+            open: OpenInvitations::new(data_dir),
+        });
         let config = AgentConfig {
             hooks: enrollments.clone(),
             // For wallets that don't resolve did:peer:4
@@ -183,27 +211,84 @@ impl Agent {
 
     /// Creates an OOB 2.0 invitation from a fresh did:peer:2. Its URL is
     /// `<origin>/oob?_oob=…`. The caller runs the connection from the
-    /// returned inbox and calls [`Agent::close`] when done.
-    pub async fn invite(&self, goal: &str) -> Result<Pending> {
+    /// returned inbox and calls [`Agent::close`] when done. Until a wallet
+    /// takes it or it expires, [`Agent::restore`] brings it back after a
+    /// restart.
+    pub async fn invite(
+        &self,
+        goal: &str,
+        expires: i64,
+        enrollment: Option<String>,
+    ) -> Result<Pending> {
         let invitation = self
             .didcomm
             .create_invitation(Some(goal), Some(protocol::GOAL_ENROLL), false)
             .await?;
+        let did = self
+            .didcomm
+            .storage()
+            .load::<OwnDid>(&canonical_did(&invitation.did))
+            .await?
+            .ok_or_else(|| anyhow!("the invitation's DID is gone"))?
+            .value;
+        let open = OpenInvitation {
+            invitation,
+            did,
+            expires,
+            enrollment,
+        };
+        if let Err(e) = self.enrollments.open.save(&open) {
+            self.close(&open.invitation.id).await;
+            return Err(e);
+        }
+        Ok(self.wait_for_wallet(open))
+    }
+
+    /// The invitations that were open when the CA stopped, for the caller to
+    /// run as those of [`Agent::invite`]. Call it once, before serving.
+    pub async fn restore(&self, now: i64) -> Result<Vec<Pending>> {
+        let mut restored = vec![];
+        for open in self.enrollments.open.load(now)? {
+            let storage = self.didcomm.storage();
+            storage.insert(open.did.clone()).await?;
+            storage.insert(open.invitation.clone()).await?;
+            restored.push(self.wait_for_wallet(open));
+        }
+        Ok(restored)
+    }
+
+    fn wait_for_wallet(&self, open: OpenInvitation) -> Pending {
         let (tx, inbox) = mpsc::unbounded_channel();
-        self.enrollments.0.lock().unwrap().insert(
-            invitation.id.clone(),
+        self.enrollments.running.lock().unwrap().insert(
+            open.invitation.id.clone(),
             Enrollment {
-                our_did: invitation.did.clone(),
+                our_did: open.invitation.did.clone(),
                 connection: None,
                 inbox: tx,
             },
         );
-        Ok(Pending { invitation, inbox })
+        Pending {
+            invitation: open.invitation,
+            expires: open.expires,
+            enrollment: open.enrollment,
+            inbox,
+        }
+    }
+
+    /// Whether an exchange with a wallet is under way: a restart loses it.
+    pub fn busy(&self) -> bool {
+        let running = self.enrollments.running.lock().unwrap();
+        running.values().any(|e| e.connection.is_some())
     }
 
     /// Forgets an invitation, its connection and its keys.
     pub async fn close(&self, invitation_id: &str) {
-        self.enrollments.0.lock().unwrap().remove(invitation_id);
+        self.enrollments
+            .running
+            .lock()
+            .unwrap()
+            .remove(invitation_id);
+        self.enrollments.open.remove(invitation_id);
         if let Err(e) = self.didcomm.end_invitation(invitation_id).await {
             tracing::warn!(invitation_id, "could not forget an invitation: {e}");
         }
@@ -213,7 +298,7 @@ impl Agent {
     /// WebSocket, filling in `from` and `to`.
     pub async fn send_on(&self, invitation_id: &str, msg: Message) -> Result<()> {
         let connection = {
-            let enrollments = self.enrollments.0.lock().unwrap();
+            let enrollments = self.enrollments.running.lock().unwrap();
             enrollments
                 .get(invitation_id)
                 .and_then(|e| e.connection.clone())

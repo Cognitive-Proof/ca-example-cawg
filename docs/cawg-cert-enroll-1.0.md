@@ -144,7 +144,7 @@ an unsupported key type, or a key it has already certified for another identity
 (`…key-reused`).
 
 ### `challenge`
-`type: …/challenge`, with `expires_time` (default +15 min; +24 h for `email-code`).
+`type: …/challenge`, with `expires_time` (default +15 min; +55 min for `email-code`, as the wallet keeps a WebSocket open meanwhile).
 
 ```jsonc
 {
