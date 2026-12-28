@@ -40,8 +40,9 @@ pub struct Config {
 
 type AppState = Arc<Service>;
 
-/// Builds the service and its router.
-pub fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
+/// Builds the service and its router, and resumes what a restart
+/// interrupted.
+pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
     let origin = config.origin.trim_end_matches('/').to_string();
     let ca = Ca::load_or_create(
         &config.data_dir.join("pki"),
@@ -56,8 +57,10 @@ pub fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         &origin,
         &service_keys(&config.data_dir)?,
         Service::ca_service(&[ca.root_fingerprint()], &origin),
+        &config.data_dir,
     )?);
     let service = Service::new(agent, ca, store, &origin, config.resend.clone());
+    service.resume().await?;
 
     let index = config.web_dist.join("index.html");
     let router = Router::new()

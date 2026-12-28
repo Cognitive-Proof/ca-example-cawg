@@ -40,9 +40,12 @@ use crate::{
 
 /// How long an invitation waits for a wallet.
 pub const INVITATION_TTL: i64 = 15 * 60;
-/// How long a challenge stays open (`email-code`: a day, to find the email).
-pub const CHALLENGE_TTL: i64 = 15 * 60;
+/// How long a code entered on the website lasts.
 pub const EMAIL_CODE_TTL: i64 = 24 * 60 * 60;
+/// How long a challenge stays open (`email-code`: longer, to find the email).
+/// The wallet waits on its WebSocket, which Cloud Run cuts after an hour.
+pub const CHALLENGE_TTL: i64 = 15 * 60;
+pub const WALLET_CODE_TTL: i64 = 55 * 60;
 /// How long the person has to confirm the fingerprint on the website.
 pub const CONFIRM_TTL: i64 = 15 * 60;
 pub const ACK_TTL: i64 = 5 * 60;
@@ -253,12 +256,16 @@ impl Service {
         }
         let pending = self
             .agent
-            .invite("Get a NotSSL CAWG certificate for your verified email")
+            .invite(
+                "Get a NotSSL CAWG certificate for your verified email",
+                now_secs() + INVITATION_TTL,
+                Some(id.to_string()),
+            )
             .await?;
         let view = InvitationView {
             url: pending.invitation.url.clone(),
             id: pending.invitation.id.clone(),
-            expires: now_secs() + INVITATION_TTL,
+            expires: pending.expires,
         };
         self.store.write(|s| {
             if let Some(e) = s.enrollments.get_mut(id) {
@@ -270,7 +277,7 @@ impl Service {
                 e.error = None;
             }
         })?;
-        self.spawn(pending, Binding::Enrollment(id.to_string()));
+        self.spawn(pending);
         Ok(view)
     }
 
@@ -297,14 +304,18 @@ impl Service {
     pub async fn invite_public(self: &Arc<Self>) -> Result<InvitationView> {
         let pending = self
             .agent
-            .invite("Get or manage a NotSSL CAWG certificate")
+            .invite(
+                "Get or manage a NotSSL CAWG certificate",
+                now_secs() + INVITATION_TTL,
+                None,
+            )
             .await?;
         let view = InvitationView {
             url: pending.invitation.url.clone(),
             id: pending.invitation.id.clone(),
-            expires: now_secs() + INVITATION_TTL,
+            expires: pending.expires,
         };
-        self.spawn(pending, Binding::Public);
+        self.spawn(pending);
         Ok(view)
     }
 
@@ -411,13 +422,46 @@ impl Service {
 
     // ---- DIDComm connections ----
 
-    fn spawn(self: &Arc<Self>, pending: Pending, binding: Binding) {
+    /// Goes on from where the CA stopped: waits again for the wallets of open
+    /// invitations. An exchange with a wallet ended with its WebSocket, so an
+    /// enrollment in the middle of one needs a new invitation. Call it once,
+    /// before serving.
+    pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        let interrupted = |e: &Enrollment| e.serial.is_none() && e.fingerprint.is_some();
+        if self.store.read(|s| s.enrollments.values().any(interrupted)) {
+            self.store.write(|s| {
+                for e in s.enrollments.values_mut().filter(|e| interrupted(e)) {
+                    e.pending_key = None;
+                    e.fingerprint = None;
+                    e.confirmed = false;
+                    e.error.get_or_insert_with(|| {
+                        "the CA restarted before the certificate was issued".into()
+                    });
+                }
+            })?;
+        }
+        let open = self.agent.restore(now_secs()).await?;
+        if !open.is_empty() {
+            tracing::info!("waiting again for {} open invitations", open.len());
+        }
+        for pending in open {
+            self.spawn(pending);
+        }
+        Ok(())
+    }
+
+    fn spawn(self: &Arc<Self>, pending: Pending) {
         let svc = self.clone();
+        let binding = match pending.enrollment {
+            Some(id) => Binding::Enrollment(id),
+            None => Binding::Public,
+        };
         tokio::spawn(async move {
             let mut conn = Conn {
                 svc: svc.clone(),
                 inbox: pending.inbox,
                 invitation_id: pending.invitation.id,
+                expires: pending.expires,
                 thid: None,
             };
             if let Err(stop) = conn.run(&binding).await {
@@ -454,6 +498,8 @@ struct Conn {
     svc: Arc<Service>,
     inbox: mpsc::UnboundedReceiver<Inbound>,
     invitation_id: String,
+    /// When the invitation stops waiting for a wallet.
+    expires: i64,
     /// The exchange's thread, once known, for a final problem report.
     thid: Option<String>,
 }
@@ -471,7 +517,7 @@ struct Request {
 
 impl Conn {
     async fn run(&mut self, binding: &Binding) -> Result<(), Stop> {
-        let first = self.next(now_secs() + INVITATION_TTL).await?;
+        let first = self.next(self.expires).await?;
         match first.message.type_.as_str() {
             REQUEST => self.enroll(first, binding).await,
             REVOKE if matches!(binding, Binding::Public) => self.revoke(first).await,
@@ -498,7 +544,7 @@ impl Conn {
         // Challenge.
         let nonce = B64URL.encode(rand::random::<[u8; 32]>());
         let ttl = if req.method == Method::EmailCode {
-            EMAIL_CODE_TTL
+            WALLET_CODE_TTL
         } else {
             CHALLENGE_TTL
         };
@@ -514,7 +560,7 @@ impl Conn {
                 email,
                 "Your NotSSL enrollment code",
                 &format!(
-                    "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 24 hours. If it wasn't you, ignore this email."
+                    "A wallet asked NotSSL for a CAWG certificate for {email}.\n\nIf that was you, enter this code in your wallet: {code}\n\nIt expires in 55 minutes. If it wasn't you, ignore this email."
                 ),
             )
             .await?;

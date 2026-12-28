@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod client;
 pub mod keys;
+pub mod open;
 pub mod proof;
 pub mod signing;
 pub mod web;

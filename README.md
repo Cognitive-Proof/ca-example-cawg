@@ -52,7 +52,7 @@ DID keys and `data/state.json`.
 |---|---|---|
 | `PORT` | `4011` | |
 | `PUBLIC_ORIGIN` | `http://localhost:$PORT` | The origin wallets reach the CA at. Sets the `did:web`, DIDComm endpoints, invitation links and the CRL URL. |
-| `DATA_DIR` | `./data` | State, the generated root, the CA's DID keys. |
+| `DATA_DIR` | `./data` | State, open invitations with their keys, the generated root, the CA's DID keys. |
 | `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` for the CRL. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
 | `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
@@ -75,6 +75,14 @@ docker run -p 8080:8080 -v ca-data:/data -e PUBLIC_ORIGIN=http://localhost:8080 
 
 The image listens on 8080 and keeps its state in `/data`; mount a volume there. For `CA_CERT` and
 `CA_KEY`, mount the PEM files and point the variables at them. The image also has `enroll-wallet`.
+
+### Restarts
+
+The CA can stop at any time, so it can run where idle instances are shut down (Cloud Run with no minimum
+instances). Invitations that no wallet has taken are kept in `DATA_DIR/invitations` and work again after a start.
+An exchange with a wallet runs on the wallet's WebSocket and ends with it: the wallet starts again with a new
+invitation. On SIGTERM the CA waits up to 8 seconds for exchanges to finish. Run one instance at a time, since
+`state.json` has one writer.
 
 ## Try it with the test wallet
 
@@ -139,7 +147,8 @@ The end-to-end tests cover:
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
-- the DID document and Discover Features.
+- the DID document and Discover Features;
+- restarts: open invitations still work, used and expired ones don't, and an interrupted enrollment starts over.
 
 ## Not implemented
 

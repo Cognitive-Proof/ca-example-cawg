@@ -24,7 +24,44 @@ use tokio::sync::mpsc;
 struct Ca {
     origin: String,
     http: reqwest::Client,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    /// Everything the server runs: dropping it is the process dying.
+    server: Option<tokio::runtime::Runtime>,
+}
+
+/// Runs a CA on its own runtime, as its own process would.
+async fn serve(
+    dir: &std::path::Path,
+    origin: &str,
+    resend: Option<Resend>,
+    listener: std::net::TcpListener,
+) -> tokio::runtime::Runtime {
+    let config = Config {
+        origin: origin.into(),
+        data_dir: dir.into(),
+        ca_files: None,
+        web_dist: dir.join("dist"),
+        resend,
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ready = runtime.spawn(async move {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (router, _) = build(&config).await.unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    });
+    ready.await.unwrap();
+    runtime
+}
+
+impl Drop for Ca {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 impl Ca {
@@ -34,22 +71,66 @@ impl Ca {
 
     async fn start_with(resend: Option<Resend>) -> Ca {
         let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let config = Config {
-            origin: origin.clone(),
-            data_dir: dir.path().into(),
-            ca_files: None,
-            web_dist: dir.path().join("dist"),
-            resend,
-        };
-        let (router, _) = build(&config).unwrap();
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let server = serve(dir.path(), &origin, resend, listener).await;
         Ca {
             origin,
             http: reqwest::Client::new(),
-            _dir: dir,
+            dir,
+            server: Some(server),
         }
+    }
+
+    /// Stops the server where it is, with its connections and tasks.
+    fn kill(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.shutdown_background();
+        }
+    }
+
+    /// Kills the server and starts another on the same data and port.
+    /// `between` changes the data while none runs.
+    async fn restart(&mut self, between: impl FnOnce(&std::path::Path)) {
+        self.kill();
+        let addr = self.origin.trim_start_matches("http://").to_string();
+        let mut tries = 0;
+        let listener = loop {
+            match std::net::TcpListener::bind(&addr) {
+                Ok(listener) => break listener,
+                Err(e) if tries == 100 => panic!("{addr} is still in use: {e}"),
+                Err(_) => tries += 1,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        between(self.dir.path());
+        self.http = reqwest::Client::new();
+        self.server = Some(serve(self.dir.path(), &self.origin, None, listener).await);
+    }
+
+    /// The files of open invitations.
+    fn saved(&self) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(self.dir.path().join("invitations"))
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Starts a web enrollment and verifies its email. Returns its id.
+    async fn verified_enrollment(&self, email: &str) -> String {
+        let (_, created) = self
+            .post("/api/enrollments", json!({ "email": email }))
+            .await;
+        let id = created["id"].as_str().unwrap().to_string();
+        let code = self.latest_code(email).await;
+        let path = format!("/api/enrollments/{id}/code");
+        assert_eq!(self.post(&path, json!({ "code": code })).await.0, 200);
+        id
+    }
+
+    async fn enrollment_invitation(&self, id: &str) -> String {
+        let path = format!("/api/enrollments/{id}/invitation");
+        let (_, invitation) = self.post(&path, json!({})).await;
+        invitation["url"].as_str().unwrap().to_string()
     }
 
     async fn get(&self, path: &str) -> Value {
@@ -846,4 +927,146 @@ async fn without_resend_the_outbox_holds_the_email() {
         .await
         .unwrap();
     assert_eq!(health.text().await.unwrap(), "ok");
+}
+
+/// Enrolls with a web enrollment's invitation, confirming on the page.
+/// Returns the certificate's serial.
+async fn enroll_and_confirm(ca: &Arc<Ca>, id: &str, url: &str, email: &str) -> String {
+    let (tx, mut fingerprints) = mpsc::unbounded_channel();
+    let mut p = prompt(ca);
+    p.fingerprints = Some(tx);
+    let (key, identifier) = (new_key(), format!("mailto:{email}"));
+    let confirm = async {
+        let fp = fingerprints.recv().await.expect("a fingerprint");
+        let path = format!("/api/enrollments/{id}/confirm");
+        assert_eq!(ca.post(&path, json!({ "fingerprint": fp })).await.0, 200);
+    };
+    let (cert, ()) = tokio::join!(
+        wallet::enroll(participant(url, &identifier, &key, None), &mut p),
+        confirm
+    );
+    cert.unwrap().serial
+}
+
+#[tokio::test]
+async fn open_invitations_outlive_a_restart() {
+    let mut ca = Ca::start().await;
+    let public = ca.public_invitation().await;
+    let id = ca.verified_enrollment("pat@example.com").await;
+    let bound = ca.enrollment_invitation(&id).await;
+    assert_eq!(ca.saved().len(), 2);
+
+    // Twice: a restored invitation stays saved
+    ca.restart(|_| {}).await;
+    ca.restart(|_| {}).await;
+    assert_eq!(ca.saved().len(), 2);
+
+    let ca = Arc::new(ca);
+    let cert = wallet::enroll(
+        participant(&public, "mailto:sam@example.com", &new_key(), None),
+        &mut prompt(&ca),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cert.method, "email-code");
+
+    // Still bound to its enrollment, which is still verified
+    let serial = enroll_and_confirm(&ca, &id, &bound, "pat@example.com").await;
+    let page = ca.get(&format!("/api/enrollments/{id}")).await;
+    assert_eq!(page["step"], "issued");
+    assert_eq!(page["certificate"]["serial"], serial.as_str());
+    assert!(ca.saved().is_empty(), "keys go when a wallet connects");
+}
+
+#[tokio::test]
+async fn a_restart_does_not_reopen_a_used_invitation() {
+    let mut ca = Ca::start().await;
+    let url = ca.public_invitation().await;
+    let shared = Arc::new(ca);
+    wallet::enroll(
+        participant(&url, "mailto:pat@example.com", &new_key(), None),
+        &mut prompt(&shared),
+    )
+    .await
+    .unwrap();
+    ca = Arc::into_inner(shared).unwrap();
+    ca.restart(|_| {}).await;
+    let ca = Arc::new(ca);
+    let again = wallet::enroll(
+        participant(&url, "mailto:pat@example.com", &new_key(), None),
+        &mut prompt(&ca),
+    )
+    .await;
+    assert!(again.is_err());
+    assert_eq!(
+        ca.get("/api/certificates").await.as_array().unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_restart_drops_expired_and_unreadable_invitations() {
+    let mut ca = Ca::start().await;
+    let expired = ca.public_invitation().await;
+    let file = ca.saved().remove(0);
+    ca.restart(|dir| {
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        saved["expires"] = json!(1);
+        std::fs::write(&file, saved.to_string()).unwrap();
+        std::fs::write(dir.join("invitations/cut-short.json.tmp"), "{").unwrap();
+        std::fs::write(dir.join("invitations/bad.json"), "{").unwrap();
+    })
+    .await;
+    let names: Vec<_> = ca
+        .saved()
+        .iter()
+        .map(|p| p.file_name().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, ["bad.json"]);
+
+    let ca = Arc::new(ca);
+    let refused = wallet::enroll(
+        participant(&expired, "mailto:pat@example.com", &new_key(), None),
+        &mut prompt(&ca),
+    )
+    .await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn an_enrollment_interrupted_by_a_restart_starts_over() {
+    let mut ca = Ca::start().await;
+    let id = ca.verified_enrollment("pat@example.com").await;
+    let url = ca.enrollment_invitation(&id).await;
+    let shared = Arc::new(ca);
+    let (tx, mut fingerprints) = mpsc::unbounded_channel();
+    let wallet = {
+        let ca = shared.clone();
+        tokio::spawn(async move {
+            let mut p = prompt(&ca);
+            p.fingerprints = Some(tx);
+            let key = new_key();
+            wallet::enroll(
+                participant(&url, "mailto:pat@example.com", &key, None),
+                &mut p,
+            )
+            .await
+        })
+    };
+    fingerprints.recv().await.unwrap();
+    wallet.abort();
+    let _ = wallet.await;
+    ca = Arc::into_inner(shared).unwrap();
+    let page = ca.get(&format!("/api/enrollments/{id}")).await;
+    assert_eq!(page["step"], "confirm");
+
+    ca.restart(|_| {}).await;
+    let page = ca.get(&format!("/api/enrollments/{id}")).await;
+    assert_eq!(page["step"], "connect");
+    assert!(page["fingerprint"].is_null());
+    assert!(page["error"].as_str().unwrap().contains("restarted"));
+
+    let ca = Arc::new(ca);
+    let url = ca.enrollment_invitation(&id).await;
+    enroll_and_confirm(&ca, &id, &url, "pat@example.com").await;
 }
