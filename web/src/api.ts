@@ -13,18 +13,33 @@ export type Certificate = {
   method: string;
   policy: string;
   policy_label: string;
+  /** The test level of assurance. */
+  level?: string | null;
   issued: number;
   not_after: number;
   acked: boolean;
   renews: string | null;
   revoked: { at: number; reason: string } | null;
   chain_pem: string;
+  /** Who it's for, where the page shows that instead of the identifier. */
+  subject?: string | null;
+};
+
+export type IdDocument = {
+  type: string;
+  jurisdiction: string;
+  issuing_authority: string;
+  document_number: string;
+  given_name: string;
+  family_name: string;
+  issue_date: string;
+  expiry_date: string;
 };
 
 export type Enrollment = {
   id: string;
   email: string;
-  step: "verify" | "connect" | "confirm" | "issuing" | "issued";
+  step: "verify" | "document" | "presence" | "failed" | "connect" | "confirm" | "issuing" | "issued";
   verified: boolean;
   code_live: boolean;
   invitation_expires: number;
@@ -32,6 +47,13 @@ export type Enrollment = {
   pending_key: string | null;
   error: string | null;
   certificate: Certificate | null;
+  /** Only for a verified person. */
+  person: {
+    document: IdDocument | null;
+    name: string | null;
+    specimens: { id: string; document: IdDocument }[];
+    requested: boolean;
+  } | null;
 };
 
 export type CaInfo = {
@@ -44,6 +66,8 @@ export type CaInfo = {
   policies: { oid: string; method: string; label: string }[];
   issued: number;
   revoked: number;
+  /** The offer for a verified person, if this CA has it on. */
+  offer: { id: string; title: string; summary: string; document_types: string[]; max_days: number; records: string; agreement: string } | null;
   /** `resend`: real email, no public outbox. `outbox`: nothing is sent; codes are at /outbox. */
   email: "resend" | "outbox";
 };
@@ -70,6 +94,11 @@ export const api = {
   enrollmentInvitation: (id: string) => call<Invitation>("POST", `/api/enrollments/${id}/invitation`, {}),
   confirm: (id: string, fingerprint: string) => call("POST", `/api/enrollments/${id}/confirm`, { fingerprint }),
   revoke: (id: string) => call("POST", `/api/enrollments/${id}/revoke`, {}),
+  createPerson: () => call<{ id: string }>("POST", "/api/persons", {}),
+  checkDocument: (id: string, specimen: string) => call("POST", `/api/enrollments/${id}/document`, { specimen }),
+  checkPresence: (id: string, check: { method: string; face_consent: boolean; values_confirmed: boolean; matches: boolean }) =>
+    call("POST", `/api/enrollments/${id}/presence`, check),
+  abandon: (id: string) => call("POST", `/api/enrollments/${id}/abandon`, {}),
   publicInvitation: () => call<Invitation>("POST", "/api/invitations", {}),
   certificates: () => call<Certificate[]>("GET", "/api/certificates"),
   outbox: () => call<Email[]>("GET", "/api/outbox"),

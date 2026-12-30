@@ -25,7 +25,7 @@ should pin. To issue under did-com-o-tron's CAWG test root, set
 | | Where the invitation comes from | What the CA does |
 |---|---|---|
 | **Web enrollment** | The person verifies their email at `/enroll/…` on the site. The page shows an invitation (QR and link) **bound to that enrollment**. | Method `enrollment`. The CA sends a key fingerprint; the person confirms on the web page that it matches the one the wallet shows; then the CA issues. |
-| **Public invitation** | The `/wallet` page, or `POST /api/invitations` → `{ "url": … }`. | Method `email-code` for a person (a 6-digit code is emailed to them and they type it into the wallet), `did-web` for a service's agent, `renewal` if the request names a certificate to renew, or `revoke`. |
+| **Public invitation** | The `/wallet` page, or `POST /api/invitations` → `{ "url": … }`. | Method `email-code` for a person (a 6-digit code is emailed to them and they type it into the wallet), `did` for a person who wants their DID in the certificate instead of an email, `did-web` for a service's agent, `renewal` if the request names a certificate to renew, or `revoke`. |
 
 The invitation does not carry the email. For a web enrollment the wallet must ask the person,
 and it must be **the email they verified on the site**.
@@ -106,14 +106,17 @@ exchange until 24 hours after it expires. Other content under a used `id` is ref
 }
 ```
 - `profile`: `participant` (a person) or `agent` (a service).
-- `identifier`: `mailto:<email>` for a participant; the service's `did:web:…` for an agent.
+- `identifier`: `mailto:<email>` for a participant, or their `did:key` or `did:web` (at most 64
+  characters); the service's `did:web:…` for an agent. The certificate names this one identifier
+  and no other. **Before sending a DID, tell the person** that it will be public in everything they
+  sign, and links those files to each other and to its other uses.
 - `proofing`: methods the wallet can do. On a web-enrollment invitation the CA always uses
-  `enrollment`. On a public one, a participant must offer `email-code`; a wallet that offers
+  `enrollment`. On a public one, a participant must offer `email-code`, or `did` for a DID; a wallet that offers
   only `enrollment` is told to start at `/enroll`.
 - `renews` (optional): the serial of the certificate being renewed.
 
 **challenge.** Body: `{ "ca_did": "did:web:…", "nonce": "…", "method": "enrollment" | "email-code" |
-"did-web" | "renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to":
+"did" | "did-web" | "renewal", "alg": ["EdDSA"] }` (`["ES256"]` when the key is P-256), plus `"sent_to":
 "<email>"` for `email-code`. Its `expires_time` is when the `response` must have arrived: 15 minutes,
 or 10 for `email-code`.
 
@@ -144,6 +147,8 @@ certified (§6). For a renewal it also needs a `prior-proof` by the old certific
   the CA ends with `e.p.…proofing-failed`.
 - **did-web:** the CA fetches `https://<host>/.well-known/did.json` (http for localhost), and
   the key must be in its `assertionMethod`.
+- **did:** the same for a person's `did:web`. A `did:key` must be the key being certified. The CA
+  checks again at each renewal. This method is ahead of the protocol draft.
 
 **status** (web enrollment only). Body: `{ "state": "pending", "fingerprint": "30ED 67B6 …" }`. The
 web page shows the same fingerprint. **Show the fingerprint of the key you hold**, and tell the person
@@ -160,15 +165,15 @@ The attachment `{ "id": "chain", "media_type": "application/pem-certificate-chai
    not a CA.
 4. `serial` is the leaf's, in lowercase hex without leading zeros. `not_after` is its end, as
    `YYYY-MM-DDTHH:MM:SSZ`. `assurance` is one of its policies.
-5. The SAN matches: rfc822Name = the email for a participant; a URI equal to the service's
-   origin for an agent.
+5. The SAN matches and has nothing else: rfc822Name = the email, or a URI = the DID, for a
+   participant; a URI equal to the service's origin for an agent.
 
 Then send `ack` with `thid` = the request's id and body `{ "serial": "<serial>" }`. If the chain fails a check, send a problem report instead, with `pthid` = the request's
 id and body `{ "code": "e.p.msg.cawg-cert-enroll.chain-mismatch", "comment": "…" }`. The CA then
 revokes the certificate it just issued.
 
 The leaf is valid for a year. It carries a certificate policy naming how the identity was
-checked (see the README's table) and a CRL distribution point (`/crl`). The intermediate has its own
+checked, for a person a second one naming the test level of assurance (see the README's tables), and a CRL distribution point (`/crl`). The intermediate has its own
 (`/root.crl`), signed by the root. Check both.
 
 ## 6. The proof attachment
@@ -243,6 +248,7 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 | `key-reused` | This key was certified before, for anyone. Use a new one. |
 | `invalid-nonce`, `expired` | Wrong nonce, or too slow. |
 | `proofing-failed` | No try left, no more codes for now, or the did:web doesn't list the key. |
+| `did-mismatch`, `did-unavailable` | The person's DID doesn't list the key, or its document can't be read. |
 | `not-confirmed` | Nobody confirmed the fingerprint on the site before the exchange ended. |
 | `renewal-refused` | The certificate to renew is unknown, expired, revoked, renewed before or for another identity, or a proof is wrong. |
 | `ca-unverified` | From the wallet: the challenge isn't provably by the CA it names. |
@@ -250,6 +256,10 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 
 Each comes as a Report Problem 2.0 message, `{ "code", "comment" }`, with `pthid` = the request
 id. Show the person the `comment`.
+
+A verified person's certificate (LOA2, simulated) also needs an offer, a `preview` and an `approval`,
+which this guide and the copy of the protocol in `docs/` don't cover yet. See the README, `src/wallet.rs`
+and [the current draft](https://github.com/Cognitive-Proof/did-com-o-tron/pull/11).
 
 ## 9. Testing it
 

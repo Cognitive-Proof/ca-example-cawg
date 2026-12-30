@@ -12,6 +12,8 @@
 //! - `RESEND_API_KEY`: send email through Resend. Without it, email only
 //!   goes to the outbox at /outbox
 //! - `EMAIL_FROM`: the sender for Resend, on a domain verified there
+//! - `SIMULATED_PERSON=1`: offer certificates for a verified person at
+//!   /person, with made-up documents and simulated checks (default off)
 
 use std::{future::IntoFuture as _, path::PathBuf, sync::Arc, time::Duration};
 
@@ -48,10 +50,16 @@ async fn main() -> anyhow::Result<()> {
             .map(PathBuf::from)
             .unwrap_or_else(|_| "web/dist".into()),
         resend: Resend::from_env(),
+        simulated_person: std::env::var("SIMULATED_PERSON").is_ok_and(|v| v == "1"),
     };
     match &config.resend {
         Some(r) => tracing::info!("email through Resend, from {}", r.from),
         None => tracing::info!("no RESEND_API_KEY: email only goes to /outbox"),
+    }
+    if config.simulated_person {
+        tracing::warn!(
+            "offering verified-person certificates after SIMULATED checks: for testing only"
+        );
     }
     let (router, service) = build(&config).await?;
     tracing::info!(

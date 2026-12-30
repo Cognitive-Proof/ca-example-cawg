@@ -181,7 +181,7 @@ pub struct Agent {
     didcomm: owt_agent::Agent,
     did: String,
     did_json: Value,
-    /// Signs the CA's challenges.
+    /// Signs the CA's challenges and previews.
     key: ed25519_dalek::SigningKey,
     enrollments: Arc<Enrollments>,
 }
@@ -251,7 +251,7 @@ impl Agent {
         &self.did_json
     }
 
-    /// Adds the CA's proof to a challenge that is complete otherwise.
+    /// Adds the CA's proof to a challenge or a preview that is complete otherwise.
     pub fn sign(&self, msg: &mut Message) -> Result<()> {
         let kid = self.did_json["assertionMethod"][0]
             .as_str()

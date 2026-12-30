@@ -19,6 +19,8 @@ when given a key; without one, codes are kept at `/outbox`.
 |---|---|
 | **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
 | **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
+| **A DID** (`/did`) | A person's certificate that names their DID instead of an email. The CA checks that the DID lists the key. |
+| **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). |
 | **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
 | **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
 | **Transparency** | `/certificates` lists everything issued. |
@@ -30,7 +32,17 @@ Certificate policies (UUID-based `2.25` OIDs, so they need no registration):
 |---|---|
 | Web enrollment | `2.25.120448505483828851554523113490993960831` |
 | Email code | `2.25.9061689272360440753207303963379542560` |
+| A person's DID | `2.25.145964719859212272442591061616656573491` |
 | did:web (agents) | `2.25.111539598291638641373769653813166272438` |
+| Verified person, simulated checks | `2.25.237087004300041070492703855713898406060` |
+
+A person's certificate also has the policy of its **test level of assurance**. CAWG hasn't assigned identifiers for its levels, so these are this CA's own
+and mean nothing elsewhere. A service's certificate has none.
+
+| Level | The certificate names | The CA checked | OID |
+|---|---|---|---|
+| LOA1 | One of an email or a DID | Control of it, and not who the person is | `2.25.85277637488476816084708512485454571906` |
+| LOA2 | A person's full, given and family name | A photo ID and the person's presence, both simulated | `2.25.122524257058307336574232866780391933376` |
 
 A renewal keeps the policy of the certificate it renews, and renewal without new proofing stops
 two years after the identity was last proofed.
@@ -56,6 +68,7 @@ DID keys and `data/state.json`.
 | `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` and must allow an intermediate. It signs only the intermediate, made in `DATA_DIR/pki`, and `/root.crl`. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
 | `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
+| `SIMULATED_PERSON` | | `1` turns on the [verified person](#a-verified-person-simulated) offer. For testing only. |
 | `EMAIL_FROM` | `NotSSL Example <onboarding@resend.dev>` | The sender for Resend. Its domain must be verified in your Resend account. |
 
 For live front-end editing, run `npm run dev` in `web/` (port 4014; the API and DIDComm are
@@ -105,6 +118,14 @@ cargo run --bin enroll-wallet -- did-doc --key agent.pem --origin https://servic
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --agent did:web:service.example --key agent.pem
 ```
 
+A person can have a DID in the certificate instead of an email. `--did key` uses the key itself, as a `did:key`. A `did:web` must list the key under
+`assertionMethod`, and at most 64 characters fit. This is ahead of the protocol draft, which allows a person's DID only with an offer and has no `did` method.
+Sign-off identifies people by email so far, so it doesn't accept these certificates yet.
+
+```bash
+cargo run --bin enroll-wallet -- enroll --invitation '<url>' --did key
+```
+
 An agent can have a **P-256** key instead: add `--key-type p256` when the tool creates the key (an existing PKCS#8 PEM is
 recognized by itself). `did-doc` then lists it as a `Multikey`:
 
@@ -119,12 +140,43 @@ The service's `did.json` must list the key under `assertionMethod`, as a `Multik
 
 Each invitation works for one wallet: get a new one for each command.
 
+## A verified person (simulated)
+
+With `SIMULATED_PERSON=1`, `/person` issues a certificate with a person's name, on a government photo ID and a check that
+they are the person on it. **Both checks are simulated.** The page has three made-up IDs to choose from, one of them expired, and
+takes no real name, image or number. The certificate has a policy OID of its own, and that of the test LOA2.
+
+1. The person picks a specimen ID, confirms what was read from it, and is "compared" with its photo, by a person or, with separate
+   consent, automatically. You choose the outcome.
+2. The page shows a single-use invitation. The wallet asks for the offer by its digest, and the person confirms the key's fingerprint on the page.
+3. The CA sends a signed `preview` of the exact certificate, with the subscriber agreement. The wallet checks it against the
+   offer. Only the wallet's signed `approval` leads to a certificate, and exactly to that one.
+
+The subject is only the full, given and family name, and the one alternative name repeats it. There is no email or DID. It ends with the ID, or after a year. The checks count
+for one request in one browser session: a decline, a failure or a restart deletes them.
+
+The offer is an [enrollment manifest](https://github.com/Cognitive-Proof/did-com-o-tron/pull/11) at `/offers/verified-person`, and the messages follow
+the same draft. It is newer than the copy of the protocol in `docs/`.
+
+```bash
+SIMULATED_PERSON=1 cargo run
+```
+
+```bash
+cargo run --bin enroll-wallet -- enroll --invitation '<url>' --offer http://localhost:4011/offers/verified-person --root <root fingerprint>
+```
+
+Limits: these certificates aren't renewed. Sign-off identifies people by email so far, so it doesn't accept them yet. Like all others, they are listed at
+`/certificates`, name included. A real CA would replace `check_document` and `check_presence` in `src/person.rs`.
+
 ## Layout
 
 | Path | |
 |---|---|
 | `src/didcomm/` | The DIDComm v2 agent, on Open Wallet Tauri's `owt-agent` (envelopes, DIDs, Out-of-Band 2.0, transports): an invitation per enrollment, the CA's `did:web` document, and `did:key` message proofs in attachments. |
 | `src/enroll.rs` | The CA's side: one task per invitation runs `request` → `challenge` → `response` → (`status`) → `issue` → `ack`, or `revoke`. Also the web enrollment. |
+| `src/offer.rs` | Reading an offer, and checking a preview and a certificate against it. The CA and the wallet both use it. |
+| `src/person.rs` | The verified-person offer, the specimen IDs and the simulated checks. |
 | `src/wallet.rs` | The applicant's side, used by `enroll-wallet` and the tests: CSR, proofs, chain checks. |
 | `src/ca.rs`, `src/x509.rs` | Root, leaf issuance, certificate policies and the CRL (rcgen); CSR, leaf and chain checks (x509-parser). |
 | `src/http.rs` | JSON API, DIDComm HTTP and WebSocket endpoints, public CA files, the front end. |
@@ -148,6 +200,9 @@ The end-to-end tests cover:
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
+- a person's DID, as `did:key` and `did:web`, one that doesn't list the key or can't be read, and its renewal;
+- a verified person: the exact certificate that was approved, its end with the ID, failed and missing checks, another browser, a wrong or missing approval,
+  a request for another offer, a restart, and the offer being off by default;
 - the DID document and Discover Features;
 - retries: a lost answer is sent again, also after a restart, and nothing is issued, revoked, mailed or counted twice;
 - the limits on codes, the times and shape of messages, and a wallet that declines;

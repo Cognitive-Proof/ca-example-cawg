@@ -16,6 +16,7 @@ use x509_parser::{
 
 use crate::{
     didcomm::signing::{PublicKey, SubjectKey},
+    offer::Attribute,
     protocol::Method,
     x509,
 };
@@ -29,11 +30,36 @@ pub mod policy {
     pub const EMAIL_CODE: &str = "2.25.9061689272360440753207303963379542560";
     /// A service's agent key, listed in its did:web.
     pub const DID_WEB: &str = "2.25.111539598291638641373769653813166272438";
+    /// A person's name from a government photo ID, with a presence check:
+    /// both simulated. For testing only.
+    pub const SIMULATED_PERSON: &str = "2.25.237087004300041070492703855713898406060";
 
+    /// A person's DID, which lists the key.
+    pub const DID: &str = "2.25.145964719859212272442591061616656573491";
+
+    /// Level of assurance 1, for tests: the person controls the email or the
+    /// DID in the certificate. Nobody checked who they are. CAWG hasn't
+    /// assigned its own identifiers for the levels.
+    pub const TEST_LOA1: &str = "2.25.85277637488476816084708512485454571906";
+    /// Level of assurance 2, for tests: the person's name was verified, here
+    /// in a simulation.
+    pub const TEST_LOA2: &str = "2.25.122524257058307336574232866780391933376";
+
+    /// The level that a check gives. A service's has none.
+    pub fn level(oid: &str) -> Option<&'static str> {
+        match oid {
+            WEB_ENROLLMENT | EMAIL_CODE | DID => Some(TEST_LOA1),
+            SIMULATED_PERSON => Some(TEST_LOA2),
+            _ => None,
+        }
+    }
+
+    /// Of a certificate without an offer.
     pub fn for_method(method: super::Method) -> Option<&'static str> {
         match method {
             super::Method::Enrollment => Some(WEB_ENROLLMENT),
             super::Method::EmailCode => Some(EMAIL_CODE),
+            super::Method::Did => Some(DID),
             super::Method::DidWeb => Some(DID_WEB),
             super::Method::Renewal => None,
         }
@@ -43,7 +69,11 @@ pub mod policy {
         match oid {
             WEB_ENROLLMENT => "Web enrollment",
             EMAIL_CODE => "Email code",
+            SIMULATED_PERSON => "Verified person (simulated test)",
+            DID => "DID",
             DID_WEB => "did:web",
+            TEST_LOA1 => "LOA1 (test)",
+            TEST_LOA2 => "LOA2 (test, simulated)",
             _ => "Unknown",
         }
     }
@@ -58,8 +88,11 @@ const ANY_POLICY: &str = "2.5.29.32.0";
 /// Who a leaf certificate is for.
 pub enum Subject<'a> {
     Email(&'a str),
+    Did(&'a str),
     /// A service, by origin (`https://host`).
     Service(&'a str),
+    /// A person, by the names in their identity document.
+    Person(&'a [Attribute]),
 }
 
 pub struct Issued {
@@ -197,8 +230,29 @@ impl Ca {
         policy_oid: &str,
         not_after: Option<i64>,
     ) -> Result<Issued> {
+        let mut policies = vec![policy_oid.to_string()];
+        policies.extend(policy::level(policy_oid).map(str::to_string));
+        self.issue_valid(key, subject, &policies, self.validity(not_after))
+    }
+
+    /// The validity a leaf issued now would get, at most until `not_after`.
+    pub fn validity(&self, not_after: Option<i64>) -> (i64, i64) {
+        let from = OffsetDateTime::now_utc().unix_timestamp() - 5 * 60;
+        let longest = (from + LEAF_DAYS * 24 * 60 * 60).min(self.intermediate_not_after);
+        (from, not_after.map_or(longest, |t| t.min(longest)))
+    }
+
+    /// Issues a leaf with exactly this validity, which [`Ca::validity`] gave.
+    pub fn issue_valid(
+        &self,
+        key: &PublicKey,
+        subject: Subject,
+        policies: &[String],
+        (not_before, not_after): (i64, i64),
+    ) -> Result<Issued> {
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
+        let mut names = None;
         match subject {
             Subject::Email(email) => {
                 dn.push(DnType::CommonName, email);
@@ -208,12 +262,28 @@ impl Ca {
                     ExtendedKeyUsagePurpose::Other(vec![1, 3, 6, 1, 5, 5, 7, 3, 36]),
                 ];
             }
+            Subject::Did(did) => {
+                dn.push(DnType::CommonName, did);
+                params.subject_alt_names = vec![SanType::URI(did.try_into()?)];
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::Other(vec![
+                    1, 3, 6, 1, 5, 5, 7, 3, 36,
+                ])];
+            }
             Subject::Service(origin) => {
                 dn.push(
                     DnType::CommonName,
                     origin.split_once("://").map_or(origin, |(_, h)| h),
                 );
                 params.subject_alt_names = vec![SanType::URI(format!("{origin}/").try_into()?)];
+                params.extended_key_usages = vec![ExtendedKeyUsagePurpose::Other(vec![
+                    1, 3, 6, 1, 5, 5, 7, 3, 36,
+                ])];
+            }
+            Subject::Person(attributes) => {
+                for a in attributes {
+                    dn.push(DnType::from_oid(&attribute_oid(&a.kind)?), a.value.as_str());
+                }
+                names = Some(subject_as_alt_name(attributes)?);
                 params.extended_key_usages = vec![ExtendedKeyUsagePurpose::Other(vec![
                     1, 3, 6, 1, 5, 5, 7, 3, 36,
                 ])];
@@ -227,19 +297,13 @@ impl Ca {
         params.crl_distribution_points = vec![CrlDistributionPoint {
             uris: vec![self.crl_url.clone()],
         }];
-        params.custom_extensions = vec![certificate_policies(policy_oid)?];
+        params.custom_extensions = vec![certificate_policies(policies)?];
+        params.custom_extensions.extend(names);
 
         let serial = new_serial();
         params.serial_number = Some(SerialNumber::from_slice(&serial));
-        let now = OffsetDateTime::now_utc();
-        params.not_before = now - Duration::minutes(5);
-        let max = (now + Duration::days(LEAF_DAYS)).min(OffsetDateTime::from_unix_timestamp(
-            self.intermediate_not_after,
-        )?);
-        params.not_after = match not_after {
-            Some(t) => OffsetDateTime::from_unix_timestamp(t)?.min(max),
-            None => max,
-        };
+        params.not_before = OffsetDateTime::from_unix_timestamp(not_before)?;
+        params.not_after = OffsetDateTime::from_unix_timestamp(not_after)?;
         let leaf = params.signed_by(&SubjectKey::from(key), &self.intermediate)?;
         Ok(Issued {
             serial: x509::hex(&serial),
@@ -326,7 +390,7 @@ fn new_intermediate(
     params.crl_distribution_points = vec![CrlDistributionPoint {
         uris: vec![crl_url.to_string()],
     }];
-    params.custom_extensions = vec![certificate_policies(ANY_POLICY)?];
+    params.custom_extensions = vec![certificate_policies(&[ANY_POLICY.into()])?];
     params.serial_number = Some(SerialNumber::from_slice(&new_serial()));
     let now = OffsetDateTime::now_utc();
     let root_ends = OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp())?;
@@ -400,14 +464,43 @@ fn reason_code(name: &str) -> Option<RevocationReason> {
     })
 }
 
-/// `certificatePolicies` (2.5.29.32) with one policy and no qualifiers:
-/// `SEQUENCE { SEQUENCE { OBJECT IDENTIFIER } }`.
-fn certificate_policies(oid: &str) -> Result<CustomExtension> {
-    let oid_der = der_oid(oid)?;
-    let info = der_tlv(0x30, &oid_der);
+/// `certificatePolicies` (2.5.29.32) without qualifiers:
+/// `SEQUENCE OF SEQUENCE { OBJECT IDENTIFIER }`.
+fn certificate_policies(oids: &[String]) -> Result<CustomExtension> {
+    let mut info = vec![];
+    for oid in oids {
+        info.extend(der_tlv(0x30, &der_oid(oid)?));
+    }
     Ok(CustomExtension::from_oid_content(
         &[2, 5, 29, 32],
         der_tlv(0x30, &info),
+    ))
+}
+
+/// The OIDs of the subject attributes an offer can lead to.
+fn attribute_oid(kind: &str) -> Result<[u64; 4]> {
+    Ok(match kind {
+        "commonName" => [2, 5, 4, 3],
+        "surname" => [2, 5, 4, 4],
+        "givenName" => [2, 5, 4, 42],
+        _ => bail!("the subject can't have a {kind}"),
+    })
+}
+
+/// `subjectAltName` (2.5.29.17) with one directoryName that repeats the
+/// subject, as rcgen encodes that.
+fn subject_as_alt_name(attributes: &[Attribute]) -> Result<CustomExtension> {
+    let mut sets = vec![];
+    for a in attributes {
+        let oid = attribute_oid(&a.kind)?.map(|arc| arc.to_string());
+        let mut attribute = der_oid(&oid.join("."))?;
+        attribute.extend(der_tlv(0x0c, a.value.as_bytes()));
+        sets.extend(der_tlv(0x31, &der_tlv(0x30, &attribute)));
+    }
+    let subject = der_tlv(0x30, &sets);
+    Ok(CustomExtension::from_oid_content(
+        &[2, 5, 29, 17],
+        der_tlv(0x30, &der_tlv(0xa4, &subject)),
     ))
 }
 
@@ -512,7 +605,7 @@ mod tests {
         assert_eq!(leaf.serial, issued.serial);
         assert_eq!(leaf.key, key);
         assert_eq!(leaf.emails, vec!["b@example.com"]);
-        assert_eq!(leaf.policies, vec![policy::EMAIL_CODE]);
+        assert_eq!(leaf.policies, [policy::EMAIL_CODE, policy::TEST_LOA1]);
         assert!(leaf.ekus.contains(&x509::EKU_DOCUMENT_SIGNING.to_string()));
         assert!(leaf.digital_signature && !leaf.is_ca);
 

@@ -10,6 +10,8 @@ pub const REQUEST: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/reques
 pub const CHALLENGE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/challenge";
 pub const RESPONSE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/response";
 pub const STATUS: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/status";
+pub const PREVIEW: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/preview";
+pub const APPROVAL: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/approval";
 pub const ISSUE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/issue";
 pub const ACK: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/ack";
 pub const REVOKE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke";
@@ -21,12 +23,15 @@ pub use owt_agent::protocols::{PROBLEM_REPORT, TRUST_PING_RESPONSE};
 pub const GOAL_ENROLL: &str = "cawg.cert-enroll";
 
 pub const CSR_MEDIA_TYPE: &str = "application/pkcs10";
+pub const AGREEMENT_MEDIA_TYPE: &str = "text/plain";
 pub const CHAIN_MEDIA_TYPE: &str = "application/pem-certificate-chain";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Profile {
-    /// A person: rfc822Name SAN = the verified email.
+    /// A person: rfc822Name SAN = the verified email, or URI SAN = the
+    /// checked DID. With an offer, what
+    /// the approved preview says.
     Participant,
     /// A service's agent key: URI SAN = the service's origin.
     Agent,
@@ -39,6 +44,8 @@ pub enum Method {
     Enrollment,
     /// A code sent to the requested email.
     EmailCode,
+    /// The person's DID lists the key (`participant`).
+    Did,
     /// The service's did:web lists the key (`agent`).
     DidWeb,
     /// Renewal of an unexpired certificate for the same identity.
@@ -50,6 +57,7 @@ impl Method {
         match self {
             Method::Enrollment => "enrollment",
             Method::EmailCode => "email-code",
+            Method::Did => "did",
             Method::DidWeb => "did-web",
             Method::Renewal => "renewal",
         }
@@ -75,6 +83,11 @@ pub mod problem {
     /// The wallet's: the challenge isn't provably by the CA it names.
     pub const CA_UNVERIFIED: &str = "e.p.msg.cawg-cert-enroll.ca-unverified";
     pub const STATUS_UNAVAILABLE: &str = "e.p.msg.cawg-cert-enroll.status-unavailable";
+    pub const DID_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.did-mismatch";
+    pub const DID_UNAVAILABLE: &str = "e.p.msg.cawg-cert-enroll.did-unavailable";
+    pub const UNSUPPORTED_OFFER: &str = "e.p.msg.cawg-cert-enroll.unsupported-offer";
+    pub const OFFER_CHANGED: &str = "e.p.msg.cawg-cert-enroll.offer-changed";
+    pub const PREVIEW_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.preview-mismatch";
     pub const UNEXPECTED: &str = "e.p.msg.cawg-cert-enroll.unexpected-message";
 }
 

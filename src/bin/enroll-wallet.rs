@@ -4,6 +4,8 @@
 //! ```text
 //! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
 //! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
+//! enroll-wallet enroll --invitation <url> --did <did:web>|key [--key …]   (your DID instead of an email)
+//! enroll-wallet enroll --invitation <url> --offer <url> [--key …]   (a certificate with your name)
 //! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
 //! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
 //! enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]   (prints a did.json listing the key)
@@ -19,6 +21,7 @@ use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use ca_example_cawg::{
     didcomm::{signing::PublicKey, web},
+    offer::{Offer, Planned},
     protocol::{Method, Profile},
     wallet::{self, CodeRequest, EnrollRequest, KeyType, Prompt},
 };
@@ -74,6 +77,27 @@ impl Prompt for Terminal {
         println!();
     }
 
+    async fn approve_certificate(&mut self, planned: &Planned, agreement: &str) -> Result<bool> {
+        println!();
+        println!("  This is the exact certificate. ALL of it is public in every file you sign:");
+        for attribute in &planned.subject {
+            println!("    {:<12} {}", attribute.kind, attribute.value);
+        }
+        println!("    {:<12} {}", "type", planned.kind);
+        println!("    {:<12} {}", "policy", planned.policies.join(", "));
+        println!("    {:<12} {}", "usage", planned.eku.join(", "));
+        println!(
+            "    {:<12} {} to {}",
+            "valid", planned.not_before, planned.not_after
+        );
+        println!();
+        for line in agreement.lines() {
+            println!("  | {line}");
+        }
+        println!();
+        confirm("Is all of this right, and do you accept the agreement?").await
+    }
+
     fn note(&mut self, text: &str) {
         println!("  · {text}");
     }
@@ -103,14 +127,41 @@ async fn main() -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| out.join("key.pem"));
             let key = wallet::load_or_create_key(&key_path, key_type)?;
-            let (profile, identifier, proofing) = match (get("email"), get("agent")) {
-                (Some(email), None) => (
+            let offer = match get("offer") {
+                Some(url) => Some(Offer::fetch(&url).await?),
+                None => None,
+            };
+            if let Some(offer) = &offer {
+                show_offer(offer);
+            }
+            // "key": the DID that is the key itself
+            let did = get("did").map(|did| match did.as_str() {
+                "key" => key.public().did_key(),
+                _ => did,
+            });
+            if let Some(did) = &did {
+                println!("This DID will be public in everything you sign with the certificate:");
+                println!("  {did}");
+                println!("It links those files to each other, and to its other uses.");
+                if !confirm("Do you want it in your certificate?").await? {
+                    bail!("nothing was sent");
+                }
+            }
+            let named = (get("email"), get("agent"), &offer, did);
+            let (profile, identifier, proofing) = match named {
+                (None, None, None, Some(did)) => (Profile::Participant, did, vec![Method::Did]),
+                (None, None, Some(_), None) => (
+                    Profile::Participant,
+                    key.public().did_key(),
+                    vec![Method::Enrollment],
+                ),
+                (Some(email), None, None, None) => (
                     Profile::Participant,
                     format!("mailto:{}", email.to_lowercase()),
                     vec![Method::Enrollment, Method::EmailCode],
                 ),
-                (None, Some(did)) => (Profile::Agent, did, vec![Method::DidWeb]),
-                _ => bail!("give --email (a person) or --agent (a service's did:web)"),
+                (None, Some(did), None, None) => (Profile::Agent, did, vec![Method::DidWeb]),
+                _ => bail!("give one of --email, --did or --offer (a person), or --agent (a service's did:web)"),
             };
             let old = if command == "renew" {
                 Some((
@@ -128,6 +179,7 @@ async fn main() -> Result<()> {
                 key: key.as_ref(),
                 proofing,
                 renews: old.as_ref().map(|(s, k)| (s.as_str(), k.as_ref())),
+                offer: offer.as_ref(),
                 accepted_roots: get("root").map(|r| vec![r]),
                 trusted_cas: get("ca").into_iter().collect(),
             };
@@ -188,6 +240,22 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn show_offer(offer: &Offer) {
+    let m = &offer.manifest;
+    let ca = web::shown_host(&m.ca);
+    println!("Offer: {} by {ca}, version {}", m.title, m.version);
+    if m.test {
+        println!("  TEST: this isn't a real certificate authority's certificate.");
+    }
+    println!("  Public:   your given and family name, as your ID has them");
+    println!("  Private:  the ID's issuer, number and dates, and how you were checked");
+    println!("  Records:  {}", m.records.summary);
+    println!(
+        "  Lasts:    {} days, or until your ID expires",
+        m.certificate.max_days
+    );
+}
+
 fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
     let mut flags = HashMap::new();
     let mut it = args.iter();
@@ -206,6 +274,8 @@ fn usage() -> ! {
         "usage:
   enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
   enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
+  enroll-wallet enroll --invitation <url> --did <did:web>|key [--key …]
+  enroll-wallet enroll --invitation <url> --offer <url> [--key …]
   enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
   enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
   enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]"

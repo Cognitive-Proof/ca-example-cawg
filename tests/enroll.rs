@@ -34,6 +34,7 @@ async fn serve(
     dir: &std::path::Path,
     origin: &str,
     resend: Option<Resend>,
+    simulated_person: bool,
     listener: std::net::TcpListener,
 ) -> tokio::runtime::Runtime {
     let config = Config {
@@ -42,6 +43,7 @@ async fn serve(
         ca_files: None,
         web_dist: dir.join("dist"),
         resend,
+        simulated_person,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -70,10 +72,15 @@ impl Ca {
     }
 
     async fn start_with(resend: Option<Resend>) -> Ca {
+        Self::start_offering(resend, true).await
+    }
+
+    /// `person`: with the offer for a verified person.
+    async fn start_offering(resend: Option<Resend>, person: bool) -> Ca {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let server = serve(dir.path(), &origin, resend, listener).await;
+        let server = serve(dir.path(), &origin, resend, person, listener).await;
         Ca {
             origin,
             http: reqwest::Client::new(),
@@ -105,7 +112,7 @@ impl Ca {
         };
         between(self.dir.path());
         self.http = reqwest::Client::new();
-        self.server = Some(serve(self.dir.path(), &self.origin, None, listener).await);
+        self.server = Some(serve(self.dir.path(), &self.origin, None, true, listener).await);
     }
 
     /// The files of open invitations.
@@ -310,6 +317,7 @@ fn participant<'a>(
         key,
         proofing: vec![Method::Enrollment, Method::EmailCode],
         renews: None,
+        offer: None,
         accepted_roots: roots,
         trusted_cas: vec![],
     }
@@ -419,7 +427,7 @@ async fn web_enrollment_issues_after_the_fingerprint_is_confirmed() {
     assert_eq!(cert.method, "enrollment");
     let leaf = leaf(&cert);
     assert_eq!(leaf.emails, vec!["pat@example.com"]);
-    assert_eq!(leaf.policies, vec![policy::WEB_ENROLLMENT]);
+    assert_eq!(leaf.policies, [policy::WEB_ENROLLMENT, policy::TEST_LOA1]);
     assert_eq!(leaf.key, key.public());
     ca.until(&cert.serial, |c| c["acked"] == true).await;
     assert_eq!(
@@ -502,7 +510,10 @@ async fn email_code_renewal_and_revocation() {
     .unwrap();
     assert_eq!(p.retries.len(), 1, "one wrong code, then the right one");
     assert_eq!(cert.method, "email-code");
-    assert_eq!(leaf(&cert).policies, vec![policy::EMAIL_CODE]);
+    assert_eq!(
+        leaf(&cert).policies,
+        [policy::EMAIL_CODE, policy::TEST_LOA1]
+    );
     ca.until(&cert.serial, |c| c["acked"] == true).await;
 
     // The leaf comes with the intermediate, and each has its own list.
@@ -566,7 +577,7 @@ async fn email_code_renewal_and_revocation() {
     assert_eq!(renewed.method, "renewal");
     assert_eq!(
         leaf(&renewed).policies,
-        vec![policy::EMAIL_CODE],
+        [policy::EMAIL_CODE, policy::TEST_LOA1],
         "a renewal keeps the original assurance"
     );
     // The old certificate stays good, so grants made with it do too
@@ -672,6 +683,7 @@ async fn an_agent_is_certified_for_the_key_its_did_web_lists() {
         key,
         proofing: vec![Method::DidWeb],
         renews: None,
+        offer: None,
         accepted_roots: None,
         trusted_cas: vec![],
     };
@@ -720,6 +732,7 @@ fn agent<'a>(url: &'a str, did: &'a str, key: &'a dyn WalletKey) -> EnrollReques
         key,
         proofing: vec![Method::DidWeb],
         renews: None,
+        offer: None,
         accepted_roots: None,
         trusted_cas: vec![],
     }
@@ -1431,5 +1444,646 @@ mod by_hand {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         panic!("the CA didn't take the {DECLINE}");
+    }
+}
+
+fn did_request<'a>(url: &'a str, did: &'a str, key: &'a dyn WalletKey) -> EnrollRequest<'a> {
+    EnrollRequest {
+        proofing: vec![Method::Did],
+        ..participant(url, did, key, None)
+    }
+}
+
+/// A person's did:web that lists these keys.
+async fn persons_did(keys: &[&SigningKey]) -> String {
+    let listed: Vec<String> = keys.iter().map(|k| k.public().did_key()).collect();
+    let (_, did) = serve_did_web(|did| json!({ "id": did, "assertionMethod": listed })).await;
+    did
+}
+
+#[tokio::test]
+async fn a_person_can_be_certified_for_a_did_instead_of_an_email() {
+    let ca = Arc::new(Ca::start().await);
+    let (key, next) = (new_key(), new_key());
+    let own = key.public().did_key();
+    let web = persons_did(&[&next]).await;
+    for (did, key) in [(&own, &key), (&web, &next)] {
+        let url = ca.public_invitation().await;
+        let cert = wallet::enroll(did_request(&url, did, key), &mut prompt(&ca)).await;
+        let cert = cert.unwrap();
+        assert_eq!(cert.method, "did");
+        assert_eq!(cert.assurance.as_deref(), Some(policy::TEST_LOA1));
+        let leaf = leaf(&cert);
+        assert_eq!(leaf.subject, [("commonName".to_string(), did.clone())]);
+        assert_eq!(leaf.uris, std::slice::from_ref(did));
+        assert!(leaf.emails.is_empty() && leaf.other_names == 0);
+        assert_eq!(leaf.ekus, [x509::EKU_DOCUMENT_SIGNING]);
+        assert_eq!(leaf.policies, [policy::DID, policy::TEST_LOA1]);
+        let view = ca.certificate(&cert.serial).await;
+        assert_eq!(view["level"], "LOA1 (test)");
+    }
+    assert_eq!(ca.get("/api/outbox").await, json!([]));
+}
+
+#[tokio::test]
+async fn a_did_that_does_not_list_the_key_is_refused() {
+    let ca = Arc::new(Ca::start().await);
+    let (key, other) = (new_key(), new_key());
+    let long = format!("did:web:{}.example", "a".repeat(60));
+    let cases = [
+        (other.public().did_key(), problem::DID_MISMATCH),
+        (persons_did(&[&other]).await, problem::DID_MISMATCH),
+        ("did:web:127.0.0.1%3A1".into(), problem::DID_UNAVAILABLE),
+        ("did:example:pat".into(), problem::UNSUPPORTED_PROFILE),
+        (long, problem::UNSUPPORTED_PROFILE),
+    ];
+    for (did, code) in cases {
+        let url = ca.public_invitation().await;
+        let refused = wallet::enroll(did_request(&url, &did, &key), &mut prompt(&ca)).await;
+        assert_eq!(problem_code(&refused.unwrap_err()), code, "{did}");
+    }
+    // Not after an email's check, on the website or by code
+    let id = ca.verified_enrollment("pat@example.com").await;
+    let url = ca.enrollment_invitation(&id).await;
+    let did = key.public().did_key();
+    let mut request = did_request(&url, &did, &key);
+    request.proofing = vec![Method::Enrollment, Method::Did];
+    let refused = wallet::enroll(request, &mut prompt(&ca)).await;
+    let code = problem_code(&refused.unwrap_err());
+    assert_eq!(code, problem::ENROLLMENT_NOT_FOUND);
+    let url = ca.public_invitation().await;
+    let refused = wallet::enroll(participant(&url, &did, &key, None), &mut prompt(&ca)).await;
+    let code = problem_code(&refused.unwrap_err());
+    assert_eq!(code, problem::PROOFING_FAILED);
+    assert_eq!(ca.get("/api/certificates").await, json!([]));
+}
+
+#[tokio::test]
+async fn a_did_certificate_is_renewed_only_for_a_key_the_did_lists() {
+    let ca = Arc::new(Ca::start().await);
+    let (old, new, stranger) = (new_key(), new_key(), new_key());
+    let did = persons_did(&[&old, &new]).await;
+    let url = ca.public_invitation().await;
+    let first = wallet::enroll(did_request(&url, &did, &old), &mut prompt(&ca)).await;
+    let serial = first.unwrap().serial;
+    for (key, listed) in [(&stranger, false), (&new, true)] {
+        let url = ca.public_invitation().await;
+        let mut request = did_request(&url, &did, key);
+        request.renews = Some((&serial, &old));
+        let renewed = wallet::enroll(request, &mut prompt(&ca)).await;
+        if listed {
+            let leaf = leaf(&renewed.unwrap());
+            assert_eq!(leaf.uris, std::slice::from_ref(&did));
+            assert_eq!(leaf.policies, [policy::DID, policy::TEST_LOA1]);
+        } else {
+            let code = problem_code(&renewed.unwrap_err());
+            assert_eq!(code, problem::DID_MISMATCH);
+        }
+    }
+}
+
+/// A verified person's certificate: simulated checks on the page, then a
+/// preview that the wallet approves.
+mod person {
+    use super::*;
+    use ca_example_cawg::{
+        didcomm::{
+            client::{WalletClient, WsSession},
+            proof::{self, PROOF},
+        },
+        offer::{self, Offer, Planned},
+        protocol::{
+            APPROVAL, CHALLENGE, ISSUE, PREVIEW, PROBLEM_REPORT, REQUEST, RESPONSE, STATUS,
+        },
+        wallet::csr_der,
+    };
+    use owt_didcomm::{Attachment, Message};
+
+    /// One browser session on the page.
+    #[derive(Clone)]
+    struct Page {
+        ca: Arc<Ca>,
+        id: String,
+        cookie: String,
+    }
+
+    impl Page {
+        async fn start(ca: &Arc<Ca>) -> Self {
+            let url = format!("{}/api/persons", ca.origin);
+            let res = ca.http.post(url).json(&json!({})).send().await.unwrap();
+            assert_eq!(res.status(), 200);
+            let cookie = res.headers()["set-cookie"].to_str().unwrap().to_string();
+            assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+            let id = res.json::<Value>().await.unwrap()["id"].clone();
+            Self {
+                ca: ca.clone(),
+                id: id.as_str().unwrap().into(),
+                cookie: cookie.split(';').next().unwrap().into(),
+            }
+        }
+
+        /// With both checks passed.
+        async fn passed(ca: &Arc<Ca>, specimen: &str) -> Self {
+            let page = Self::start(ca).await;
+            page.ok("document", json!({ "specimen": specimen })).await;
+            page.ok("presence", presence(true)).await;
+            page
+        }
+
+        async fn post(&self, action: &str, body: Value) -> (u16, Value) {
+            let url = format!("{}/api/enrollments/{}/{action}", self.ca.origin, self.id);
+            let request = self.ca.http.post(url).header("cookie", &self.cookie);
+            let res = request.json(&body).send().await.unwrap();
+            (res.status().as_u16(), res.json().await.unwrap())
+        }
+
+        async fn ok(&self, action: &str, body: Value) -> Value {
+            let (status, body) = self.post(action, body).await;
+            assert_eq!(status, 200, "{action}: {body}");
+            body
+        }
+
+        async fn refused(&self, action: &str, body: Value) -> String {
+            let (status, body) = self.post(action, body).await;
+            assert_eq!(status, 400, "{action}: {body}");
+            body["error"].as_str().unwrap().into()
+        }
+
+        async fn view(&self) -> Value {
+            let url = format!("{}/api/enrollments/{}", self.ca.origin, self.id);
+            let request = self.ca.http.get(url).header("cookie", &self.cookie);
+            request.send().await.unwrap().json().await.unwrap()
+        }
+
+        async fn reaches(&self, step: &str) -> Value {
+            for _ in 0..100 {
+                let view = self.view().await;
+                if view["step"] == step {
+                    return view;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("never reached {step}: {}", self.view().await);
+        }
+
+        async fn invitation(&self) -> String {
+            let invitation = self.ok("invitation", json!({})).await;
+            invitation["url"].as_str().unwrap().into()
+        }
+
+        /// The person confirms the key that the page shows.
+        async fn confirm(&self) {
+            let fp = self.reaches("confirm").await["fingerprint"].clone();
+            self.ok("confirm", json!({ "fingerprint": fp })).await;
+        }
+    }
+
+    fn presence(matches: bool) -> Value {
+        json!({ "method": "agent", "values_confirmed": true, "matches": matches })
+    }
+
+    async fn current_offer(ca: &Ca) -> Offer {
+        let url = format!("{}/offers/verified-person", ca.origin);
+        Offer::fetch(&url).await.unwrap()
+    }
+
+    /// Approves or not, and keeps what it was shown.
+    struct Approver {
+        approve: bool,
+        shown: Vec<(Planned, String)>,
+    }
+
+    #[async_trait]
+    impl Prompt for Approver {
+        async fn approve_ca(&mut self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        async fn code(&mut self, _: &CodeRequest, _: Option<&str>) -> Result<String> {
+            panic!("no code is needed")
+        }
+        fn fingerprint(&mut self, _: &str) {}
+        async fn approve_certificate(&mut self, planned: &Planned, terms: &str) -> Result<bool> {
+            self.shown.push((planned.clone(), terms.into()));
+            Ok(self.approve)
+        }
+    }
+
+    async fn enroll(page: &Page, approve: bool) -> (Result<Certificate>, Approver) {
+        let mut prompt = Approver {
+            approve,
+            shown: vec![],
+        };
+        let (url, offer, key) = (
+            page.invitation().await,
+            current_offer(&page.ca).await,
+            new_key(),
+        );
+        let did = key.public().did_key();
+        let mut request = participant(&url, &did, &key, Some(vec![page.ca.root().await]));
+        request.offer = Some(&offer);
+        let (result, ()) = tokio::join!(wallet::enroll(request, &mut prompt), page.confirm());
+        (result, prompt)
+    }
+
+    async fn issued(ca: &Ca) -> usize {
+        ca.get("/api/certificates").await.as_array().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_checked_person_gets_exactly_the_certificate_they_approved() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "passport").await;
+        let (cert, prompt) = enroll(&page, true).await;
+        let cert = cert.unwrap();
+
+        let [(planned, terms)] = prompt.shown.as_slice() else {
+            panic!("shown {} times", prompt.shown.len())
+        };
+        assert_eq!(planned.name(), "Zoë Specimen");
+        assert!(terms.contains("simulated"));
+        let leaf = leaf(&cert);
+        planned.check_leaf(&leaf).unwrap();
+        assert_eq!(
+            leaf.subject,
+            [
+                ("commonName", "Zoë Specimen"),
+                ("givenName", "Zoë"),
+                ("surname", "Specimen")
+            ]
+            .map(|(kind, value)| (kind.to_string(), value.to_string()))
+        );
+        assert!(leaf.emails.is_empty() && leaf.uris.is_empty());
+        assert_eq!(
+            leaf.directory_names,
+            std::slice::from_ref(&leaf.subject_der)
+        );
+        assert_eq!(leaf.ekus, [x509::EKU_DOCUMENT_SIGNING]);
+        assert_eq!(leaf.policies, [policy::SIMULATED_PERSON, policy::TEST_LOA2]);
+        assert_eq!(leaf.not_after - leaf.not_before, 365 * 24 * 60 * 60);
+
+        let view = page.reaches("issued").await;
+        assert_eq!(view["certificate"]["serial"], cert.serial.as_str());
+
+        // The private details are in the CA's records, and nowhere public
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let kept = &state["certificates"][&cert.serial]["approved"];
+        assert_eq!(kept["document"]["document_number"], "SPECIMEN-P-0001");
+        assert_eq!(kept["approval"]["type"], APPROVAL);
+        let der: Vec<u8> = x509::pem_chain(&cert.chain_pem).unwrap().concat();
+        let public = ca.get("/api/certificates").await.to_string();
+        for private in ["SPECIMEN-P-0001", "Utopia Passport Office"] {
+            assert!(!public.contains(private));
+            assert!(!der.windows(private.len()).any(|w| w == private.as_bytes()));
+        }
+        // The checks aren't used again
+        page.refused("invitation", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn the_certificate_ends_with_the_id() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "licence").await;
+        let expiry = page.view().await["person"]["document"]["expiry_date"].clone();
+        let (cert, _) = enroll(&page, true).await;
+        let ends = offer::day(expiry.as_str().unwrap()).unwrap();
+        assert_eq!(leaf(&cert.unwrap()).not_after, ends);
+    }
+
+    #[tokio::test]
+    async fn without_both_checks_there_is_no_invitation() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::start(&ca).await;
+        page.refused("invitation", json!({})).await;
+        page.refused("presence", presence(true)).await;
+        let why = page
+            .refused("document", json!({ "specimen": "expired" }))
+            .await;
+        assert!(why.contains("expired"), "{why}");
+        page.refused("document", json!({ "specimen": "mine" }))
+            .await;
+        // Not by the email's way either
+        page.refused("code", json!({ "code": "000000" })).await;
+        page.refused("code/resend", json!({})).await;
+        assert_eq!(ca.get("/api/outbox").await, json!([]));
+
+        page.ok("document", json!({ "specimen": "passport" })).await;
+        page.refused("invitation", json!({})).await;
+        for (field, value) in [
+            ("values_confirmed", json!(false)),
+            ("method", json!("none")),
+            // Facial comparison needs its own consent
+            ("method", json!("face")),
+        ] {
+            let mut check = presence(true);
+            check[field] = value;
+            page.refused("presence", check).await;
+        }
+
+        // Somebody else: the check ends and its data goes
+        page.ok("presence", presence(false)).await;
+        let view = page.view().await;
+        assert_eq!(view["step"], "failed");
+        assert!(view["person"]["document"].is_null());
+        for action in ["invitation", "document", "presence"] {
+            let mut body = presence(true);
+            body["specimen"] = json!("passport");
+            page.refused(action, body).await;
+        }
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        assert!(!state.contains("SPECIMEN"));
+    }
+
+    #[tokio::test]
+    async fn another_browser_sees_and_does_nothing() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "passport").await;
+        let mut stranger = page.clone();
+        for cookie in ["", "person-session=guess"] {
+            stranger.cookie = cookie.into();
+            assert_eq!(stranger.view().await["error"], "no such enrollment");
+            for (action, body) in [
+                ("document", json!({ "specimen": "licence" })),
+                ("presence", presence(true)),
+                ("invitation", json!({})),
+                ("confirm", json!({ "fingerprint": "" })),
+                ("abandon", json!({})),
+                ("revoke", json!({})),
+                ("code", json!({ "code": "1" })),
+                ("code/resend", json!({})),
+            ] {
+                assert_eq!(stranger.post(action, body).await.0, 404, "{action}");
+            }
+        }
+        assert_eq!(page.view().await["step"], "connect");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_issued_without_approval_and_the_checks_are_spent() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "passport").await;
+        let (refused, prompt) = enroll(&page, false).await;
+        assert!(refused.is_err());
+        assert_eq!(prompt.shown.len(), 1);
+        let view = page.reaches("failed").await;
+        assert!(view["person"]["document"].is_null());
+        page.refused("invitation", json!({})).await;
+        assert_eq!(issued(&ca).await, 0);
+    }
+
+    /// A wallet's side by hand.
+    struct Hand {
+        key: SigningKey,
+        ws: WsSession,
+    }
+
+    impl Hand {
+        async fn new(url: &str) -> Self {
+            let client = WalletClient::new();
+            let inviter = client.accept(url).unwrap();
+            Self {
+                key: new_key(),
+                ws: client.connect(&inviter).await.unwrap(),
+            }
+        }
+
+        fn request(&mut self, offer: &Offer) -> Message {
+            let did = self.key.public().did_key();
+            let body = json!({
+                "profile": "participant",
+                "identifier": did,
+                "key": did,
+                "proofing": ["enrollment"],
+                "offer": offer.reference,
+            });
+            let csr = Attachment::base64("csr", &csr_der(&self.key, &did).unwrap());
+            self.ws.message(REQUEST, body, None).attach(csr)
+        }
+
+        async fn ask(&mut self, msg: Message) -> Message {
+            self.ws.send(msg, &[]).await.unwrap();
+            self.ws.recv_within(10).await.unwrap()
+        }
+
+        fn signed(&mut self, type_: &str, body: Value, thid: &str) -> Message {
+            let mut msg = self.ws.message(type_, body, Some(thid));
+            proof::attach(&mut msg, &[(PROOF, &self.key)]).unwrap();
+            msg
+        }
+
+        /// Up to the preview. Returns the thread's id too.
+        async fn preview(&mut self, page: &Page) -> (Message, String) {
+            let offer = current_offer(&page.ca).await;
+            let request = self.request(&offer);
+            let thid = request.id.clone();
+            let challenge = self.ask(request).await;
+            assert_eq!(challenge.type_, CHALLENGE, "{}", challenge.body);
+            assert_eq!(challenge.body["page"], json!(["photo-id"]));
+            assert_eq!(challenge.body["offer"], json!(offer.reference));
+            let nonce = json!({ "nonce": challenge.body["nonce"] });
+            let response = self.signed(RESPONSE, nonce, &thid);
+            assert_eq!(self.ask(response).await.type_, STATUS);
+            page.confirm().await;
+            let preview = self.ws.recv_within(10).await.unwrap();
+            assert_eq!(preview.type_, PREVIEW, "{}", preview.body);
+            (preview, thid)
+        }
+
+        fn approval(&mut self, preview: &Message, thid: &str) -> Message {
+            let body = json!({
+                "nonce": preview.body["nonce"],
+                "preview_sha256": offer::preview_digest(&preview.body).unwrap(),
+            });
+            self.signed(APPROVAL, body, thid)
+        }
+    }
+
+    fn code_of(msg: &Message) -> &str {
+        assert_eq!(msg.type_, PROBLEM_REPORT, "{}", msg.body);
+        msg.body["code"].as_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_request_must_fit_the_offer_and_the_page() {
+        let ca = Arc::new(Ca::start().await);
+        type Change = (&'static str, fn(&mut Value));
+        let changes: [Change; 8] = [
+            (problem::UNSUPPORTED_OFFER, |b| {
+                b["offer"]["id"] = json!("https://ca.example/offers/other")
+            }),
+            (problem::OFFER_CHANGED, |b| {
+                b["offer"]["version"] = json!("0")
+            }),
+            (problem::OFFER_CHANGED, |b| {
+                b["offer"]["sha256"] = json!("x")
+            }),
+            (problem::UNSUPPORTED_PROFILE, |b| {
+                b["identifier"] = json!("mailto:pat@example.com")
+            }),
+            (problem::UNSUPPORTED_PROFILE, |b| {
+                b["profile"] = json!("agent")
+            }),
+            (problem::PROOFING_FAILED, |b| {
+                b["proofing"] = json!(["email-code"])
+            }),
+            (problem::RENEWAL_REFUSED, |b| b["renews"] = json!("1")),
+            // The checks don't lead to another kind of certificate
+            (problem::ENROLLMENT_NOT_FOUND, |b| {
+                b["identifier"] = json!("mailto:pat@example.com");
+                b.as_object_mut().unwrap().remove("offer");
+            }),
+        ];
+        let offer = current_offer(&ca).await;
+        for (n, (code, change)) in changes.into_iter().enumerate() {
+            let page = Page::passed(&ca, "passport").await;
+            let mut hand = Hand::new(&page.invitation().await).await;
+            let mut request = hand.request(&offer);
+            change(&mut request.body);
+            assert_eq!(code_of(&hand.ask(request).await), code, "change {n}");
+        }
+        // Invitations without the checks
+        let id = ca.verified_enrollment("pat@example.com").await;
+        for url in [
+            ca.public_invitation().await,
+            ca.enrollment_invitation(&id).await,
+        ] {
+            let mut hand = Hand::new(&url).await;
+            let request = hand.request(&offer);
+            let refused = hand.ask(request).await;
+            assert_eq!(code_of(&refused), problem::ENROLLMENT_NOT_FOUND);
+        }
+        assert_eq!(issued(&ca).await, 0);
+    }
+
+    #[tokio::test]
+    async fn only_an_approval_of_this_preview_by_this_key_issues() {
+        let ca = Arc::new(Ca::start().await);
+        // Each breaks the approval in its own way
+        for n in 0..4 {
+            let page = Page::passed(&ca, "passport").await;
+            let mut hand = Hand::new(&page.invitation().await).await;
+            let (preview, thid) = hand.preview(&page).await;
+            let mut changed = preview.clone();
+            let (message, expected) = match n {
+                0 => {
+                    changed.body["certificate"]["subject"][0]["value"] = json!("Someone Else");
+                    let message = hand.approval(&changed, &thid);
+                    (message, problem::PREVIEW_MISMATCH)
+                }
+                1 => {
+                    let digest = offer::preview_digest(&preview.body).unwrap();
+                    let body = json!({ "nonce": "other", "preview_sha256": digest });
+                    let message = hand.signed(APPROVAL, body, &thid);
+                    (message, problem::PREVIEW_MISMATCH)
+                }
+                2 => {
+                    let own = std::mem::replace(&mut hand.key, new_key());
+                    let message = hand.approval(&preview, &thid);
+                    hand.key = own;
+                    (message, problem::KEY_BINDING)
+                }
+                _ => {
+                    let nonce = json!({ "nonce": preview.body["nonce"] });
+                    (hand.signed(RESPONSE, nonce, &thid), problem::UNEXPECTED)
+                }
+            };
+            assert_eq!(code_of(&hand.ask(message).await), expected, "case {n}");
+            page.reaches("failed").await;
+        }
+        assert_eq!(issued(&ca).await, 0);
+
+        // The right one works, and a retry gets the same certificate
+        let page = Page::passed(&ca, "passport").await;
+        let mut hand = Hand::new(&page.invitation().await).await;
+        let (preview, thid) = hand.preview(&page).await;
+        let approval = hand.approval(&preview, &thid);
+        let issue = hand.ask(approval.clone()).await;
+        assert_eq!(issue.type_, ISSUE, "{}", issue.body);
+        assert_eq!(hand.ask(approval).await, issue);
+        assert_eq!(issued(&ca).await, 1);
+    }
+
+    #[tokio::test]
+    async fn stopping_on_the_page_counts_also_after_the_preview() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "passport").await;
+        let mut hand = Hand::new(&page.invitation().await).await;
+        let (preview, thid) = hand.preview(&page).await;
+        page.ok("abandon", json!({})).await;
+        let approval = hand.approval(&preview, &thid);
+        let refused = hand.ask(approval).await;
+        assert_eq!(code_of(&refused), problem::ENROLLMENT_NOT_FOUND);
+        assert_eq!(issued(&ca).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_persons_certificate_is_not_renewed() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::passed(&ca, "passport").await;
+        let mut hand = Hand::new(&page.invitation().await).await;
+        let (preview, thid) = hand.preview(&page).await;
+        let approval = hand.approval(&preview, &thid);
+        let issue = hand.ask(approval).await;
+        let serial = issue.body["serial"].as_str().unwrap();
+        let (url, key) = (ca.public_invitation().await, new_key());
+        let mut request = participant(&url, "mailto:pat@example.com", &key, None);
+        request.renews = Some((serial, &hand.key));
+        let refused = wallet::enroll(request, &mut prompt(&ca)).await.unwrap_err();
+        assert_eq!(problem_code(&refused), problem::RENEWAL_REFUSED);
+    }
+
+    #[tokio::test]
+    async fn a_restart_in_the_middle_spends_the_checks() {
+        let mut ca = Arc::new(Ca::start().await);
+        let (id, cookie) = {
+            let page = Page::passed(&ca, "passport").await;
+            let mut hand = Hand::new(&page.invitation().await).await;
+            hand.preview(&page).await;
+            (page.id.clone(), page.cookie.clone())
+        };
+        let mut inner = Arc::into_inner(ca).unwrap();
+        inner.restart(|_| {}).await;
+        ca = Arc::new(inner);
+        let page = Page { ca, id, cookie };
+        let view = page.view().await;
+        assert_eq!(view["step"], "failed");
+        assert!(view["error"].as_str().unwrap().contains("restarted"));
+        page.refused("invitation", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn the_offer_is_only_there_when_turned_on() {
+        let on = Ca::start().await;
+        let service = |doc: &Value| {
+            let services = doc["service"].as_array().unwrap().clone();
+            let ca = services
+                .into_iter()
+                .find(|s| s["type"] == "CawgCertificateAuthority");
+            ca.unwrap()["serviceEndpoint"]["offers"].clone()
+        };
+        let did = on.get("/.well-known/did.json").await;
+        assert_eq!(
+            service(&did),
+            json!([format!("{}/offers/verified-person", on.origin)])
+        );
+
+        let off = Ca::start_offering(None, false).await;
+        assert!(service(&off.get("/.well-known/did.json").await).is_null());
+        assert!(off.get("/api/ca").await["offer"].is_null());
+        for path in [
+            "/offers/verified-person",
+            "/offers/verified-person/agreement.txt",
+        ] {
+            let res = off.http.get(format!("{}{path}", off.origin)).send().await;
+            assert_eq!(res.unwrap().status(), 404, "{path}");
+        }
+        assert_eq!(off.post("/api/persons", json!({})).await.0, 400);
+        let offer = current_offer(&on).await;
+        let mut hand = Hand::new(&off.public_invitation().await).await;
+        let request = hand.request(&offer);
+        assert_eq!(
+            code_of(&hand.ask(request).await),
+            problem::UNSUPPORTED_OFFER
+        );
     }
 }
