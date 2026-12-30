@@ -101,7 +101,7 @@ This protocol can carry an enrollment that meets the policy. Using it doesn't ma
   a policy OID of the CA's own for this profile and MUST NOT carry one of the policy's. Nobody may present it as compliant.
 - Rules marked *(proposed)* come from open pull requests against the policy, tracked in the
   [enrollment plan](credential-enrollment-plan.md#policy-baseline). They apply here, and can change with the review.
-- The EKUs and the SAN of a certificate without an email aren't settled in the policy. It doesn't allow a DID in the SAN yet: [#20](https://github.com/decentralized-identity/cawg-certificate-policy/pull/20) proposes it.
+- The EKUs and the SAN of a certificate without an email aren't settled in the policy. It doesn't allow a DID in the SAN yet: [#13](https://github.com/decentralized-identity/cawg-certificate-policy/pull/13) proposes it at LOA1 and [#20](https://github.com/decentralized-identity/cawg-certificate-policy/pull/20) at LOA2.
 
 When a relying party requires a specific assurance level it MUST check the leaf policy
 against its own issuer-specific allowlist. A missing or unknown policy cannot qualify.
@@ -689,7 +689,7 @@ A certificate that names an organization is valid only while the affiliation las
   regularly and say how often in its practice statement. An unreachable status list isn't evidence that
   the affiliation has ended. It does block a new certificate.
 - If the CA learns that a DID in the certificate no longer lists the key, or has been deactivated, the
-  certificate is inaccurate and the same 5 days apply *(proposed, [#20](https://github.com/decentralized-identity/cawg-certificate-policy/pull/20))*. The wallet SHOULD warn before the person
+  certificate is inaccurate and the same 5 days apply *(proposed, [#13](https://github.com/decentralized-identity/cawg-certificate-policy/pull/13) for LOA1 and [#20](https://github.com/decentralized-identity/cawg-certificate-policy/pull/20) for LOA2)*. The wallet SHOULD warn before the person
   removes that key from their DID document.
 - If the CA learns that a [professional name](#professional-name) was never the person's, or misleads, the same applies.
 
