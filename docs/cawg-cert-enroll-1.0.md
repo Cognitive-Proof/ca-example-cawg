@@ -87,7 +87,7 @@ At the lowest level a certificate names exactly one identifier, an email or a DI
 It says nothing about who the person is.
 
 The names LOA1 and LOA2 belong to the [CAWG Certificate Policy](https://github.com/decentralized-identity/cawg-certificate-policy), as proposed in [#13](https://github.com/decentralized-identity/cawg-certificate-policy/pull/13).
-There LOA1 is that lowest level. #13 so far has only the email. A draft that adds the DID hasn't been posted yet.
+There LOA1 is that lowest level: the certificate names one email address or one DID.
 A CA MUST NOT use the names, or the policy's OIDs, for a certificate that doesn't meet the policy. The test CA's web
 enrollment hasn't been shown to. A test CA MAY show its own levels under OIDs of its own, if it labels them as tests.
 
