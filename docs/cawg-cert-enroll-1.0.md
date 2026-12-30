@@ -218,7 +218,7 @@ A renewal that reuses the identity evidence doesn't repeat this. Fresh identity 
 #### Professional name
 
 An offer can be for a [professional name](cawg-cert-enrollment-manifest-1.0.md#professional-names), such as a stage name or pen name, that the certificate shows instead of the legal name
-*(proposed, in a policy change that isn't filed yet)*. The person enters it on the offer's `page`, in the same browser session, after the CA has checked their identity evidence and before the
+*(proposed, [#22](https://github.com/decentralized-identity/cawg-certificate-policy/pull/22))*. The person enters it on the offer's `page`, in the same browser session, after the CA has checked their identity evidence and before the
 [presence check](#presence-check). The CA MUST establish all three of these:
 
 1. **Who the person is**, exactly as for a certificate with their legal name, presence check included.
