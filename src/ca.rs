@@ -1,15 +1,18 @@
-//! The certificate authority: its root, leaf issuance for the two
-//! profiles, and the CRL.
+//! The certificate authority: its root, the intermediate that issues leaves
+//! for the two profiles, and the CRL of each.
 
 use std::path::Path;
 
-use anyhow::{anyhow, Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use rcgen::{
     CertificateParams, CertificateRevocationListParams, CrlDistributionPoint, CustomExtension,
     DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair,
     KeyUsagePurpose, RevocationReason, RevokedCertParams, SanType, SerialNumber,
 };
 use time::{Duration, OffsetDateTime};
+use x509_parser::{
+    certificate::X509Certificate, extensions::ParsedExtension, prelude::FromDer as _,
+};
 
 use crate::{
     didcomm::signing::{PublicKey, SubjectKey},
@@ -47,6 +50,10 @@ pub mod policy {
 }
 
 pub const LEAF_DAYS: i64 = 365;
+/// How long an intermediate lasts, unless the root ends sooner.
+const INTERMEDIATE_DAYS: i64 = 5 * 365;
+/// `anyPolicy`: the intermediate may issue under any policy.
+const ANY_POLICY: &str = "2.5.29.32.0";
 
 /// Who a leaf certificate is for.
 pub enum Subject<'a> {
@@ -65,18 +72,26 @@ pub struct Issued {
 pub struct Ca {
     root_pem: String,
     root_der: Vec<u8>,
-    issuer: Issuer<'static, KeyPair>,
-    /// Where the CRL is served, put in each leaf.
+    /// Signs the intermediate and its CRL, nothing else.
+    root: Issuer<'static, KeyPair>,
+    intermediate_pem: String,
+    intermediate_not_after: i64,
+    /// Signs leaves and their CRL.
+    intermediate: Issuer<'static, KeyPair>,
+    /// Where the leaves' CRL is served, put in each leaf.
     crl_url: String,
+    root_crl_url: String,
 }
 
 impl Ca {
     /// Loads the root from `cert`/`key` PEM files, or creates one in `dir`
-    /// (`root.pem`, `root.key`) on first start.
+    /// (`root.pem`, `root.key`) on first start. The intermediate is always
+    /// made and kept in `dir` (`intermediate.pem`, `intermediate.key`).
     pub fn load_or_create(
         dir: &Path,
         files: Option<(&Path, &Path)>,
         crl_url: String,
+        root_crl_url: String,
     ) -> Result<Self> {
         let (cert_path, key_path) = match files {
             Some((c, k)) => (c.to_path_buf(), k.to_path_buf()),
@@ -96,13 +111,8 @@ impl Ca {
             params.not_before = OffsetDateTime::now_utc() - Duration::minutes(5);
             params.not_after = OffsetDateTime::now_utc() + Duration::days(3650);
             let cert = params.self_signed(&key)?;
+            write_private(&key_path, &key.serialize_pem())?;
             std::fs::write(&cert_path, cert.pem())?;
-            std::fs::write(&key_path, key.serialize_pem())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
-            }
             tracing::info!("created a new example root in {}", dir.display());
         }
         let root_pem = std::fs::read_to_string(&cert_path)
@@ -112,12 +122,51 @@ impl Ca {
                 .with_context(|| format!("read {}", key_path.display()))?,
         )?;
         let root_der = x509::pem_chain(&root_pem)?.remove(0);
-        let issuer = Issuer::from_ca_cert_pem(&root_pem, key)?;
+        let root = Issuer::from_ca_cert_pem(&root_pem, key)?;
+
+        let (cert_path, key_path) = (dir.join("intermediate.pem"), dir.join("intermediate.key"));
+        if !cert_path.exists() {
+            std::fs::create_dir_all(dir)?;
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+            let cert = new_intermediate(&key, &root, &root_der, &root_crl_url)?;
+            // The certificate last: without it, the next start makes both again.
+            write_private(&key_path, &key.serialize_pem())?;
+            std::fs::write(&cert_path, cert)?;
+            tracing::info!("created a new intermediate in {}", dir.display());
+        }
+        let intermediate_pem = std::fs::read_to_string(&cert_path)
+            .with_context(|| format!("read {}", cert_path.display()))?;
+        let key = KeyPair::from_pem(
+            &std::fs::read_to_string(&key_path)
+                .with_context(|| format!("read {}", key_path.display()))?,
+        )?;
+        let der = x509::pem_chain(&intermediate_pem)?.remove(0);
+        x509::verify_chain(
+            &[der.clone(), root_der.clone()],
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+        .with_context(|| {
+            format!(
+                "{} doesn't lead to this root; to start over with a new one, remove it",
+                cert_path.display()
+            )
+        })?;
+        let (_, cert) =
+            X509Certificate::from_der(&der).map_err(|e| anyhow!("intermediate: {e}"))?;
+        if cert.public_key().subject_public_key.data.as_ref() != key.public_key_raw() {
+            bail!("{} isn't the intermediate's key", key_path.display());
+        }
+        let intermediate_not_after = cert.validity().not_after.timestamp();
+        let intermediate = Issuer::from_ca_cert_pem(&intermediate_pem, key)?;
         Ok(Self {
             root_pem,
             root_der,
-            issuer,
+            root,
+            intermediate_pem,
+            intermediate_not_after,
+            intermediate,
             crl_url,
+            root_crl_url,
         })
     }
 
@@ -133,8 +182,14 @@ impl Ca {
         &self.crl_url
     }
 
+    /// Where the root's CRL is served, which covers the intermediate.
+    pub fn root_crl_url(&self) -> &str {
+        &self.root_crl_url
+    }
+
     /// Issues a leaf for `key`, valid until `not_after` (at most
-    /// [`LEAF_DAYS`]), under `policy_oid`.
+    /// [`LEAF_DAYS`], and never longer than the intermediate), under
+    /// `policy_oid`. The subject says only what was checked.
     pub fn issue(
         &self,
         key: &PublicKey,
@@ -144,8 +199,6 @@ impl Ca {
     ) -> Result<Issued> {
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
-        dn.push(DnType::CountryName, "US");
-        dn.push(DnType::OrganizationName, "NotSSL Example");
         match subject {
             Subject::Email(email) => {
                 dn.push(DnType::CommonName, email);
@@ -176,29 +229,45 @@ impl Ca {
         }];
         params.custom_extensions = vec![certificate_policies(policy_oid)?];
 
-        let mut serial: [u8; 16] = rand::random();
-        // Positive, and no leading zero digit in the hex form
-        serial[0] = serial[0] & 0x7f | 0x10;
+        let serial = new_serial();
         params.serial_number = Some(SerialNumber::from_slice(&serial));
         let now = OffsetDateTime::now_utc();
         params.not_before = now - Duration::minutes(5);
-        let max = now + Duration::days(LEAF_DAYS);
+        let max = (now + Duration::days(LEAF_DAYS)).min(OffsetDateTime::from_unix_timestamp(
+            self.intermediate_not_after,
+        )?);
         params.not_after = match not_after {
             Some(t) => OffsetDateTime::from_unix_timestamp(t)?.min(max),
             None => max,
         };
-        let leaf = params.signed_by(&SubjectKey::from(key), &self.issuer)?;
+        let leaf = params.signed_by(&SubjectKey::from(key), &self.intermediate)?;
         Ok(Issued {
             serial: x509::hex(&serial),
-            chain_pem: format!("{}{}", leaf.pem(), self.root_pem),
+            chain_pem: format!("{}{}{}", leaf.pem(), self.intermediate_pem, self.root_pem),
             not_before: params.not_before.unix_timestamp(),
             not_after: params.not_after.unix_timestamp(),
         })
     }
 
-    /// A CRL listing `revoked` (serial hex, unix time, RFC 5280 reason
-    /// name), valid for a day from its date, which is a minute ago.
+    /// The leaves' CRL listing `revoked` (serial hex, unix time, RFC 5280
+    /// reason name), valid for a day from its date, which is a minute ago.
     pub fn crl(&self, number: u64, revoked: &[(String, i64, String)]) -> Result<Vec<u8>> {
+        Self::signed_crl(&self.intermediate, &self.intermediate_pem, number, revoked)
+    }
+
+    /// The root's CRL. It is empty: the only certificate the root signs is
+    /// the intermediate, and a CA that revoked it would stop.
+    pub fn root_crl(&self) -> Result<Vec<u8>> {
+        let number = OffsetDateTime::now_utc().unix_timestamp().unsigned_abs();
+        Self::signed_crl(&self.root, &self.root_pem, number, &[])
+    }
+
+    fn signed_crl(
+        issuer: &Issuer<'static, KeyPair>,
+        issuer_pem: &str,
+        number: u64,
+        revoked: &[(String, i64, String)],
+    ) -> Result<Vec<u8>> {
         let this_update = OffsetDateTime::now_utc() - CRL_CLOCK_ALLOWANCE;
         let revoked_certs = revoked
             .iter()
@@ -217,10 +286,92 @@ impl Ca {
             crl_number: SerialNumber::from(number),
             issuing_distribution_point: None,
             revoked_certs,
-            key_identifier_method: KeyIdMethod::Sha256,
+            key_identifier_method: key_id(&x509::pem_chain(issuer_pem)?[0])?,
         };
-        Ok(params.signed_by(&self.issuer)?.der().to_vec())
+        Ok(params.signed_by(issuer)?.der().to_vec())
     }
+}
+
+/// An intermediate for `key`, signed by the root and named after it. It can
+/// issue leaves but no further CAs.
+fn new_intermediate(
+    key: &KeyPair,
+    root: &Issuer<'static, KeyPair>,
+    root_der: &[u8],
+    crl_url: &str,
+) -> Result<String> {
+    let (_, cert) = X509Certificate::from_der(root_der).map_err(|e| anyhow!("root: {e}"))?;
+    let subject = cert.subject();
+    let country = subject.iter_country().next().and_then(|c| c.as_str().ok());
+    let organization = subject
+        .iter_organization()
+        .next()
+        .and_then(|o| o.as_str().ok());
+    let mut dn = DistinguishedName::new();
+    if let Some(country) = country {
+        dn.push(DnType::CountryName, country);
+    }
+    if let Some(organization) = organization {
+        dn.push(DnType::OrganizationName, organization);
+    }
+    let name = organization.map_or(String::new(), |o| format!("{o} "));
+    dn.push(DnType::CommonName, format!("{name}CAWG Issuing CA"));
+
+    let mut params = CertificateParams::default();
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    params.use_authority_key_identifier_extension = true;
+    params.key_identifier_method = KeyIdMethod::Sha256;
+    params.crl_distribution_points = vec![CrlDistributionPoint {
+        uris: vec![crl_url.to_string()],
+    }];
+    params.custom_extensions = vec![certificate_policies(ANY_POLICY)?];
+    params.serial_number = Some(SerialNumber::from_slice(&new_serial()));
+    let now = OffsetDateTime::now_utc();
+    let root_ends = OffsetDateTime::from_unix_timestamp(cert.validity().not_after.timestamp())?;
+    params.not_before = now - Duration::minutes(5);
+    params.not_after = (now + Duration::days(INTERMEDIATE_DAYS)).min(root_ends);
+    Ok(params.signed_by(key, root)?.pem())
+}
+
+/// A certificate's own key identifier, which a CRL must name its issuer by.
+/// Each CA computes it its own way.
+fn key_id(der: &[u8]) -> Result<KeyIdMethod> {
+    let (_, cert) = X509Certificate::from_der(der).map_err(|e| anyhow!("certificate: {e}"))?;
+    let id = cert
+        .extensions()
+        .iter()
+        .find_map(|e| match e.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0.to_vec()),
+            _ => None,
+        });
+    Ok(id.map_or(KeyIdMethod::Sha256, KeyIdMethod::PreSpecified))
+}
+
+/// Random, positive, and without a leading zero digit in the hex form.
+fn new_serial() -> [u8; 16] {
+    let mut serial: [u8; 16] = rand::random();
+    serial[0] = serial[0] & 0x7f | 0x10;
+    serial
+}
+
+/// Writes a private key that only its owner can read.
+fn write_private(path: &Path, pem: &str) -> Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("write {}", path.display()))?;
+    file.write_all(pem.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 /// How far back a CRL is dated. Wallets and services refuse one from the
@@ -320,10 +471,19 @@ mod tests {
     use crate::didcomm::signing::WalletKey as _;
     use ed25519_dalek::SigningKey;
 
+    fn load(dir: &Path) -> Result<Ca> {
+        Ca::load_or_create(
+            dir,
+            None,
+            "http://localhost/crl".into(),
+            "http://localhost/root.crl".into(),
+        )
+    }
+
     #[test]
     fn issues_a_participant_leaf_with_its_policy_and_revokes_it() {
         let dir = tempfile::tempdir().unwrap();
-        let ca = Ca::load_or_create(dir.path(), None, "http://localhost/crl".into()).unwrap();
+        let ca = load(dir.path()).unwrap();
         let key = SigningKey::generate(&mut rand_core::OsRng).public();
         let issued = ca
             .issue(
@@ -338,6 +498,16 @@ mod tests {
             x509::verify_chain(&ders, time::OffsetDateTime::now_utc().unix_timestamp()).unwrap(),
             ca.root_fingerprint()
         );
+        assert_eq!(ders.len(), 3, "leaf, intermediate, root");
+        let (_, cert) = X509Certificate::from_der(&ders[0]).unwrap();
+        assert_eq!(cert.subject().to_string(), "CN=b@example.com");
+        let (_, middle) = X509Certificate::from_der(&ders[1]).unwrap();
+        assert_eq!(
+            middle.subject().to_string(),
+            "C=US, O=NotSSL Example, CN=NotSSL Example CAWG Issuing CA"
+        );
+        let limits = middle.basic_constraints().unwrap().unwrap().value;
+        assert_eq!((limits.ca, limits.path_len_constraint), (true, Some(0)));
         let leaf = x509::leaf_info(&ders[0]).unwrap();
         assert_eq!(leaf.serial, issued.serial);
         assert_eq!(leaf.key, key);
@@ -378,9 +548,120 @@ mod tests {
             86_400
         );
 
-        // A second start reuses the same root.
-        let again = Ca::load_or_create(dir.path(), None, "http://localhost/crl".into()).unwrap();
+        // The leaves' CRL is the intermediate's, the root has its own.
+        assert_eq!(parsed.issuer(), middle.subject());
+        parsed.verify_signature(middle.public_key()).unwrap();
+        let der = ca.root_crl().unwrap();
+        let (_, parsed) =
+            x509_parser::revocation_list::CertificateRevocationList::from_der(&der).unwrap();
+        let (_, root) = X509Certificate::from_der(&ders[2]).unwrap();
+        assert_eq!(parsed.issuer(), root.subject());
+        parsed.verify_signature(root.public_key()).unwrap();
+        assert_eq!(parsed.iter_revoked_certificates().count(), 0);
+
+        // A second start reuses the same root and intermediate.
+        let again = load(dir.path()).unwrap();
         assert_eq!(again.root_fingerprint(), ca.root_fingerprint());
+        assert_eq!(again.intermediate_pem, ca.intermediate_pem);
+    }
+
+    #[test]
+    fn an_intermediate_of_another_root_or_key_is_refused() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        load(one.path()).unwrap();
+        load(two.path()).unwrap();
+        let copy = |name: &str| {
+            std::fs::copy(two.path().join(name), one.path().join(name)).unwrap();
+        };
+        copy("intermediate.key");
+        let why = format!("{:#}", load(one.path()).err().unwrap());
+        assert!(why.contains("isn't the intermediate's key"), "{why}");
+        copy("intermediate.pem");
+        let why = format!("{:#}", load(one.path()).err().unwrap());
+        assert!(why.contains("doesn't lead to this root"), "{why}");
+    }
+
+    #[test]
+    fn crls_name_their_issuer_by_its_own_key_id() {
+        // A root made elsewhere, with a key identifier of its own
+        let dir = tempfile::tempdir().unwrap();
+        let key = KeyPair::generate().unwrap();
+        let mut root = CertificateParams::default();
+        root.distinguished_name
+            .push(DnType::CommonName, "Elsewhere");
+        root.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        root.key_identifier_method = KeyIdMethod::PreSpecified(vec![7; 20]);
+        let root = root.self_signed(&key).unwrap();
+        std::fs::write(dir.path().join("root.pem"), root.pem()).unwrap();
+        std::fs::write(dir.path().join("root.key"), key.serialize_pem()).unwrap();
+        let ca = load(dir.path()).unwrap();
+        let named = |crl: &[u8]| {
+            let (_, crl) =
+                x509_parser::revocation_list::CertificateRevocationList::from_der(crl).unwrap();
+            let id = crl
+                .extensions()
+                .iter()
+                .find_map(|e| match e.parsed_extension() {
+                    ParsedExtension::AuthorityKeyIdentifier(a) => a.key_identifier.clone(),
+                    _ => None,
+                });
+            id.unwrap().0.to_vec()
+        };
+        assert_eq!(named(&ca.root_crl().unwrap()), [7; 20]);
+        let der = &x509::pem_chain(&ca.intermediate_pem).unwrap()[0];
+        let KeyIdMethod::PreSpecified(own) = key_id(der).unwrap() else {
+            panic!("the intermediate has no key identifier")
+        };
+        assert_eq!(named(&ca.crl(1, &[]).unwrap()), own);
+    }
+
+    #[test]
+    fn a_leaf_ends_no_later_than_the_intermediate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca = load(dir.path()).unwrap();
+        ca.intermediate_not_after = OffsetDateTime::now_utc().unix_timestamp() + 86_400;
+        let key = SigningKey::generate(&mut rand_core::OsRng).public();
+        let issued = ca
+            .issue(
+                &key,
+                Subject::Email("b@example.com"),
+                policy::EMAIL_CODE,
+                None,
+            )
+            .unwrap();
+        assert_eq!(issued.not_after, ca.intermediate_not_after);
+    }
+
+    #[test]
+    fn a_leaf_cannot_issue_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = load(dir.path()).unwrap();
+        let chain = |is_ca: IsCa| {
+            let middle_key = KeyPair::generate().unwrap();
+            let mut middle = CertificateParams::default();
+            middle.distinguished_name.push(DnType::CommonName, "middle");
+            middle.is_ca = is_ca;
+            middle.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+            let pem = middle.signed_by(&middle_key, &ca.intermediate).unwrap();
+            let issuer = Issuer::new(middle, middle_key);
+            let leaf = CertificateParams::default()
+                .signed_by(&KeyPair::generate().unwrap(), &issuer)
+                .unwrap();
+            let pem = format!(
+                "{}{}{}{}",
+                leaf.pem(),
+                pem.pem(),
+                ca.intermediate_pem,
+                ca.root_pem
+            );
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            let why = x509::verify_chain(&x509::pem_chain(&pem).unwrap(), now);
+            format!("{:#}", why.unwrap_err())
+        };
+        assert!(chain(IsCa::ExplicitNoCa).contains("is not a CA"));
+        let too_long = chain(IsCa::Ca(rcgen::BasicConstraints::Constrained(0)));
+        assert!(too_long.contains("too many"), "{too_long}");
     }
 
     #[test]
@@ -390,6 +671,4 @@ mod tests {
             vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24]
         );
     }
-
-    use x509_parser::prelude::FromDer;
 }

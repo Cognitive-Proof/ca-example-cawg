@@ -219,9 +219,14 @@ impl Ca {
     }
 
     async fn crl_serials(&self) -> Vec<String> {
+        self.listed("/crl").await
+    }
+
+    /// The serials in the CRL at `path`.
+    async fn listed(&self, path: &str) -> Vec<String> {
         let der = self
             .http
-            .get(format!("{}/crl", self.origin))
+            .get(format!("{}{path}", self.origin))
             .send()
             .await
             .unwrap()
@@ -500,15 +505,30 @@ async fn email_code_renewal_and_revocation() {
     assert_eq!(leaf(&cert).policies, vec![policy::EMAIL_CODE]);
     ca.until(&cert.serial, |c| c["acked"] == true).await;
 
-    // The same key can't be certified for someone else.
+    // The leaf comes with the intermediate, and each has its own list.
+    assert_eq!(x509::pem_chain(&cert.chain_pem).unwrap().len(), 3);
+    assert!(ca.crl_serials().await.is_empty());
+    assert!(ca.listed("/root.crl").await.is_empty());
+
+    // The same key can't be certified again, for anyone.
+    for email in ["mailto:other@example.com", "mailto:sam@example.com"] {
+        let url = ca.public_invitation().await;
+        let err = wallet::enroll(participant(&url, email, &key, None), &mut prompt(&ca))
+            .await
+            .unwrap_err();
+        assert_eq!(problem_code(&err), problem::KEY_REUSED);
+    }
     let url = ca.public_invitation().await;
-    let err = wallet::enroll(
-        participant(&url, "mailto:other@example.com", &key, None),
-        &mut prompt(&ca),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(problem_code(&err), problem::KEY_REUSED);
+    let mut same_key = participant(&url, "mailto:sam@example.com", &key, None);
+    same_key.renews = Some((&cert.serial, &key));
+    assert_eq!(
+        problem_code(
+            &wallet::enroll(same_key, &mut prompt(&ca))
+                .await
+                .unwrap_err()
+        ),
+        problem::KEY_REUSED
+    );
 
     // A wallet that can only do web enrollment is sent to the website.
     let url = ca.public_invitation().await;
@@ -579,6 +599,14 @@ async fn email_code_renewal_and_revocation() {
         "keyCompromise"
     );
     assert!(ca.crl_serials().await.contains(&renewed.serial));
+
+    // Nor can its key be certified again.
+    let url = ca.public_invitation().await;
+    let again = participant(&url, "mailto:sam@example.com", &new, None);
+    assert_eq!(
+        problem_code(&wallet::enroll(again, &mut prompt(&ca)).await.unwrap_err()),
+        problem::KEY_REUSED
+    );
 
     // A revoked certificate can't be renewed.
     let url = ca.public_invitation().await;

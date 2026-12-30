@@ -51,6 +51,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
             .as_ref()
             .map(|(c, k)| (c.as_path(), k.as_path())),
         format!("{origin}/crl"),
+        format!("{origin}/root.crl"),
     )?;
     let store = Store::open(&config.data_dir)?;
     let agent = Arc::new(Agent::new(
@@ -70,6 +71,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         .nest_service("/didcomm", service.agent.router())
         .route("/ca.pem", get(root_pem))
         .route("/crl", get(crl))
+        .route("/root.crl", get(root_crl))
         .route("/api/ca", get(ca_info))
         .route("/api/enrollments", post(create_enrollment))
         .route("/api/enrollments/{id}", get(get_enrollment))
@@ -141,6 +143,15 @@ async fn crl(State(svc): State<AppState>) -> Result<Response, ApiError> {
     Ok(([(header::CONTENT_TYPE, "application/pkix-crl")], svc.crl()?).into_response())
 }
 
+/// For the intermediate, which its certificate points here for.
+async fn root_crl(State(svc): State<AppState>) -> Result<Response, ApiError> {
+    Ok((
+        [(header::CONTENT_TYPE, "application/pkix-crl")],
+        svc.ca.root_crl()?,
+    )
+        .into_response())
+}
+
 async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
     let (issued, revoked) = svc.store.read(|s| {
         (
@@ -158,6 +169,7 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
         "root_fingerprint": svc.ca.root_fingerprint(),
         "root_pem": svc.ca.root_pem(),
         "crl": svc.ca.crl_url(),
+        "root_crl": svc.ca.root_crl_url(),
         "policies": [
             { "oid": policy::WEB_ENROLLMENT, "method": "enrollment", "label": policy::label(policy::WEB_ENROLLMENT) },
             { "oid": policy::EMAIL_CODE, "method": "email-code", "label": policy::label(policy::EMAIL_CODE) },

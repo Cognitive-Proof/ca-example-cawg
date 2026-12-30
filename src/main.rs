@@ -4,8 +4,8 @@
 //! - `PORT` (default 4011)
 //! - `PUBLIC_ORIGIN` (default `http://localhost:$PORT`): the origin wallets
 //!   and browsers reach the CA at
-//! - `DATA_DIR` (default `./data`): state, the generated root and the CA's
-//!   DID keys
+//! - `DATA_DIR` (default `./data`): state, the generated root, the intermediate
+//!   and the CA's DID keys
 //! - `CA_CERT` and `CA_KEY`: PEM files of an existing root to issue under
 //!   (e.g. a CAWG test root) instead of the generated one
 //! - `WEB_DIST` (default `./web/dist`): the built front end

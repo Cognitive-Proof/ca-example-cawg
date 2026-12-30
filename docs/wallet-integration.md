@@ -57,8 +57,8 @@ and it must be **the email they verified on the site**.
 - The CSR is a PKCS#10 for that key, self-signed with it. The CA checks the signature and that
   the key is the request's `key`. The subject CN isn't used; the reference wallet puts the
   identifier there.
-- One key, one identity: a key already certified for a different email or agent is refused
-  (`key-reused`).
+- One key, one certificate: a key that was ever certified before is refused, for anyone
+  (`key-reused`). Make a new key for each enrollment and renewal.
 
 ## 5. The exchange
 
@@ -151,10 +151,10 @@ to compare it with the page and confirm there. Then wait for `issue` until the e
 
 **issue.** Body: `{ "serial": "<hex>", "not_after": "<RFC 3339>", "assurance": "<policy OID>" }`.
 The attachment `{ "id": "chain", "media_type": "application/pem-certificate-chain", "data": {
-"base64": "<base64 of the PEM text>" } }` holds the leaf first, then the root.
+"base64": "<base64 of the PEM text>" } }` holds the leaf first, then the intermediate, then the root.
 
 **Check the chain before acking:**
-1. It builds to the root and is in date. If you pinned a root fingerprint, the root must be it.
+1. It builds to the root and is in date. Each certificate above the leaf is a CA. If you pinned a root fingerprint, the root must be it.
 2. The leaf's key is the wallet's key.
 3. The leaf has `digitalSignature`, has EKU `documentSigning` (`1.3.6.1.5.5.7.3.36`), and is
    not a CA.
@@ -168,7 +168,8 @@ id and body `{ "code": "e.p.msg.cawg-cert-enroll.chain-mismatch", "comment": "â€
 revokes the certificate it just issued.
 
 The leaf is valid for a year. It carries a certificate policy naming how the identity was
-checked (see the README's table) and a CRL distribution point (`/crl`).
+checked (see the README's table) and a CRL distribution point (`/crl`). The intermediate has its own
+(`/root.crl`), signed by the root. Check both.
 
 ## 6. The proof attachment
 
@@ -239,7 +240,7 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 | `enrollment-not-found` | The invitation is for another enrollment or another email, has expired, or (on a public invitation) the wallet offered only `enrollment`. |
 | `invalid-csr`, `unsupported-key`, `key-binding` | The CSR is bad, the key isn't an Ed25519 did:key (or, for an agent, a P-256 one), or the CSR's key isn't `body.key`. |
 | `unsupported-profile` | Bad `profile`, or an identifier in the wrong form. |
-| `key-reused` | This key is certified for another identity. |
+| `key-reused` | This key was certified before, for anyone. Use a new one. |
 | `invalid-nonce`, `expired` | Wrong nonce, or too slow. |
 | `proofing-failed` | No try left, no more codes for now, or the did:web doesn't list the key. |
 | `not-confirmed` | Nobody confirmed the fingerprint on the site before the exchange ended. |
@@ -261,7 +262,7 @@ id. Show the person the `comment`.
 3. **Compare with the reference wallet.**
    `cargo run --bin enroll-wallet -- enroll --invitation '<url>' --email you@example.com`
    does the same exchange. `tests/enroll.rs` runs every flow end to end, refusals included.
-4. **Check results.** `/certificates` lists what was issued; `/crl` is the CRL.
+4. **Check results.** `/certificates` lists what was issued; `/crl` is the CRL, and `/root.crl` the root's.
 
 ## 10. Not yet
 

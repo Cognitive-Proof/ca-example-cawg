@@ -127,9 +127,10 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
     Ok(info)
 }
 
-/// Checks that each certificate in `ders` (leaf first) is signed by the
-/// next and the last is self-signed, and that every certificate is within
-/// its validity period. Returns the root's fingerprint.
+/// Checks that each certificate in `ders` (leaf first) is issued by the
+/// next, which must be a CA that may, and the last is self-signed, and that
+/// every certificate is within its validity period. Returns the root's
+/// fingerprint.
 pub fn verify_chain(ders: &[Vec<u8>], now: i64) -> Result<String> {
     let certs: Vec<X509Certificate> = ders
         .iter()
@@ -143,6 +144,24 @@ pub fn verify_chain(ders: &[Vec<u8>], now: i64) -> Result<String> {
         let issuer = certs.get(n + 1).unwrap_or(cert);
         cert.verify_signature(Some(issuer.public_key()))
             .with_context(|| format!("certificate {n} is not signed by the next one"))?;
+        if cert.issuer() != issuer.subject() {
+            bail!("certificate {n} names another issuer than the next one");
+        }
+        if n > 0 {
+            let limits = cert.basic_constraints()?.map(|e| e.value);
+            let limits = limits.filter(|l| l.ca);
+            let signs = cert.key_usage()?.is_none_or(|e| e.value.key_cert_sign());
+            let (Some(limits), true) = (limits, signs) else {
+                bail!("certificate {n} is not a CA");
+            };
+            // How many CAs are between it and the leaf
+            if limits
+                .path_len_constraint
+                .is_some_and(|most| n as u64 - 1 > u64::from(most))
+            {
+                bail!("certificate {n} has too many CAs under it");
+            }
+        }
         let v = cert.validity();
         if now < v.not_before.timestamp() || now > v.not_after.timestamp() {
             bail!("certificate {n} is not valid now");

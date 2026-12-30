@@ -741,11 +741,8 @@ impl Conn {
                     );
                 }
             }
-            if key_reused(s, &req.key_did, &req.identifier) {
-                return refuse(
-                    problem::KEY_REUSED,
-                    "this key is certified for another identity",
-                );
+            if key_used(s, &req.key_did) {
+                return refuse(problem::KEY_REUSED, KEY_USED);
             }
             if let Some(id) = &enrollment {
                 match s.enrollments.get_mut(id) {
@@ -945,13 +942,15 @@ impl Conn {
                         return refuse(problem::PROOFING_FAILED, "an agent is proofed by did-web")
                     }
                     Profile::Participant if offered(Method::EmailCode) => (Method::EmailCode, None),
-                    Profile::Participant if offered(Method::Enrollment) => return refuse(
-                        problem::ENROLLMENT_NOT_FOUND,
-                        format!(
+                    Profile::Participant if offered(Method::Enrollment) => {
+                        return refuse(
+                            problem::ENROLLMENT_NOT_FOUND,
+                            format!(
                             "start a web enrollment at {}/enroll and use the invitation it shows",
                             self.svc.origin
                         ),
-                    ),
+                        )
+                    }
                     Profile::Participant => {
                         return refuse(
                             problem::PROOFING_FAILED,
@@ -962,15 +961,8 @@ impl Conn {
             },
         };
 
-        if self
-            .svc
-            .store
-            .read(|s| key_reused(s, &key_did, &identifier))
-        {
-            return refuse(
-                problem::KEY_REUSED,
-                "this key is certified for another identity",
-            );
+        if self.svc.store.read(|s| key_used(s, &key_did)) {
+            return refuse(problem::KEY_REUSED, KEY_USED);
         }
         Ok(Request {
             thid,
@@ -1179,10 +1171,12 @@ fn renewable(s: &State, serial: &str, now: i64) -> bool {
             .any(|c| c.acked && c.renews.as_deref() == Some(serial))
 }
 
-fn key_reused(s: &State, key: &str, identifier: &str) -> bool {
-    s.certificates
-        .values()
-        .any(|c| c.key == key && c.identifier != identifier)
+const KEY_USED: &str = "this key was certified before; use a new one";
+
+/// Whether `key` was ever certified, for anyone: also in a certificate that
+/// was revoked or has ended.
+fn key_used(s: &State, key: &str) -> bool {
+    s.certificates.values().any(|c| c.key == key)
 }
 
 /// Revokes a certificate. Returns false if it was already revoked.

@@ -19,8 +19,8 @@ when given a key; without one, codes are kept at `/outbox`.
 |---|---|
 | **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
 | **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
-| **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. Each carries a CRL distribution point and a certificate policy naming its proofing method. |
-| **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. |
+| **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
+| **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
 | **Transparency** | `/certificates` lists everything issued. |
 | **CA identity** | `did:web` at `/.well-known/did.json`, with DIDComm endpoints and a `CawgCertificateAuthority` service naming the root's fingerprint. The root is at `/ca.pem`. |
 
@@ -45,15 +45,15 @@ cd web && npm install && npm run build && cd ..
 cargo run
 ```
 
-Then open http://localhost:4011. The first start creates an example root in `data/pki/`, the CA's
+Then open http://localhost:4011. The first start creates an example root and an intermediate in `data/pki/`, the CA's
 DID keys and `data/state.json`.
 
 | Env | Default | |
 |---|---|---|
 | `PORT` | `4011` | |
 | `PUBLIC_ORIGIN` | `http://localhost:$PORT` | The origin wallets reach the CA at. Sets the `did:web`, DIDComm endpoints, invitation links and the CRL URL. |
-| `DATA_DIR` | `./data` | State, open invitations with their keys, the generated root, the CA's DID keys. |
-| `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` for the CRL. |
+| `DATA_DIR` | `./data` | State, open invitations with their keys, the generated root, the intermediate with its key, the CA's DID keys. |
+| `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` and must allow an intermediate. It signs only the intermediate, made in `DATA_DIR/pki`, and `/root.crl`. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
 | `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
 | `EMAIL_FROM` | `NotSSL Example <onboarding@resend.dev>` | The sender for Resend. Its domain must be verified in your Resend account. |
@@ -93,7 +93,8 @@ page and `/wallet` show the exact command with their invitation, for example:
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --email you@example.com --root <root fingerprint>
 ```
 
-It creates `wallet/key.pem` (Ed25519) on first use, prints the key fingerprint to check on the
+It creates `wallet/key.pem` (Ed25519) on first use. A key is certified only once, so give another
+`--key` for each new certificate. The command prints the key fingerprint to check on the
 page, and writes `wallet/<serial>.chain.pem`. Without `--root` it accepts any root the chain builds
 to. Other commands:
 
@@ -141,7 +142,7 @@ The end-to-end tests cover:
 - web enrollment, with the fingerprint confirmed on the page and the invitation single-use;
 - an invitation used with another email;
 - email codes, with a retry;
-- refusing a key already certified for someone else;
+- refusing a key that was certified before, for anyone, also in a renewal or after revocation;
 - renewal, with and without a valid prior proof, once per certificate, with the old one left valid;
 - revocation by the right and the wrong key, and the CRL;
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
@@ -156,6 +157,7 @@ The end-to-end tests cover:
 ## Not implemented
 
 - The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
+- An offline root. This CA keeps the root key at hand to sign `/root.crl`.
 - P-256 keys for people (`participant`). Only agents can have them.
 - OCSP. Revocation is CRL only.
 - Telling a wallet that the CA revoked its certificate. Wallets check the CRL.
