@@ -4,8 +4,8 @@
 //!
 //! The CA and the wallet both read a manifest with this. It covers the part
 //! this example needs: an individual's certificate, on one government photo
-//! ID that the CA checks on its web page. Anything else is refused, never
-//! ignored.
+//! ID that the CA checks on its web page, with the name on the ID or a
+//! professional name. Anything else is refused, never ignored.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +30,7 @@ const MANIFEST_SIZE: usize = 256 * 1024;
 const COMMON_NAME: &str = "commonName";
 const GIVEN_NAME: &str = "givenName";
 const SURNAME: &str = "surname";
+const PSEUDONYM: &str = "pseudonym";
 const DAY: i64 = 24 * 60 * 60;
 /// How far the clocks of the CA and the wallet may differ.
 const CLOCK_SKEW: i64 = 60;
@@ -73,6 +74,9 @@ pub struct Manifest {
     query: Query,
     evidence: BTreeMap<String, Evidence>,
     same_person: String,
+    /// How the CA checks a professional name, if the certificate shows one
+    /// instead of the name on the ID.
+    pub professional_name: Option<ProfessionalNames>,
     fields: Vec<Field>,
     pub agreement: Agreement,
     pub records: Records,
@@ -149,12 +153,22 @@ struct Field {
     sources: Vec<Source>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
-    credential: String,
+    credential: Option<String>,
     path: Option<Vec<String>>,
     paths: Option<Vec<Vec<String>>>,
+    professional_name: Option<bool>,
+}
+
+/// The checks of a professional name. An organization's records
+/// (`enterprise-ra`) are only for a sponsor's certificate.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfessionalNames {
+    pub methods: Vec<String>,
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -232,6 +246,12 @@ impl Offer {
                 .issuers
                 .iter()
                 .any(|i| i.jurisdiction == jurisdiction)
+    }
+
+    /// Whether the certificate shows a professional name instead of the name
+    /// on the ID.
+    pub fn is_professional(&self) -> bool {
+        self.manifest.professional_name.is_some()
     }
 
     pub fn document_types(&self) -> &[String] {
@@ -337,21 +357,55 @@ impl Manifest {
             "its issuers"
         );
 
+        let id = |path, paths| Source {
+            credential: Some(document.id.clone()),
+            path,
+            paths,
+            professional_name: None,
+        };
         let (given, family) = (
             vec!["given_name".to_string()],
             vec!["family_name".to_string()],
         );
-        let expected = [
-            (COMMON_NAME, None, Some(vec![given.clone(), family.clone()])),
-            (GIVEN_NAME, Some(given), None),
-            (SURNAME, Some(family), None),
-        ];
-        ensure!(self.fields.len() == expected.len(), "its fields");
-        for (field, (kind, path, paths)) in self.fields.iter().zip(expected) {
+        let expected = if let Some(names) = &self.professional_name {
             ensure!(
-                field.kind == kind
-                    && matches!(field.sources.as_slice(), [s]
-                        if s.credential == document.id && s.path == path && s.paths == paths),
+                !names.methods.is_empty()
+                    && names
+                        .methods
+                        .iter()
+                        .all(|m| m == "confirmation" || m == "account"),
+                "how it checks the professional name"
+            );
+            ensure!(
+                names.source.starts_with(&format!("{host}/")),
+                "the rules for professional names aren't on the CA's host"
+            );
+            // The legal name is in none of them
+            [COMMON_NAME, PSEUDONYM]
+                .map(|kind| {
+                    let source = Source {
+                        credential: None,
+                        path: None,
+                        paths: None,
+                        professional_name: Some(true),
+                    };
+                    (kind, source)
+                })
+                .into()
+        } else {
+            vec![
+                (
+                    COMMON_NAME,
+                    id(None, Some(vec![given.clone(), family.clone()])),
+                ),
+                (GIVEN_NAME, id(Some(given), None)),
+                (SURNAME, id(Some(family), None)),
+            ]
+        };
+        ensure!(self.fields.len() == expected.len(), "its fields");
+        for (field, (kind, source)) in self.fields.iter().zip(expected) {
+            ensure!(
+                field.kind == kind && field.sources == [source],
                 "its field {}",
                 field.kind
             );
@@ -415,16 +469,7 @@ impl Planned {
         let terms = &offer.manifest.certificate;
         Self {
             kind: terms.kind.clone(),
-            subject: [
-                (COMMON_NAME, names.full()),
-                (GIVEN_NAME, names.given.clone()),
-                (SURNAME, names.family.clone()),
-            ]
-            .map(|(kind, value)| Attribute {
-                kind: kind.into(),
-                value,
-            })
-            .into(),
+            subject: names.subject(),
             // Without an email or a DID, it repeats the subject
             san: vec![AltName {
                 kind: "directoryName".into(),
@@ -437,7 +482,7 @@ impl Planned {
         }
     }
 
-    /// The person's full name.
+    /// The person's full name, or their professional name.
     pub fn name(&self) -> &str {
         self.value(COMMON_NAME)
     }
@@ -503,8 +548,8 @@ impl Planned {
 }
 
 /// The wallet's check of a preview's body and the agreement attached to it.
-/// The name comes from a document that only the CA saw, so the person has to
-/// check that.
+/// The name comes from a document that only the CA saw, or from its check of
+/// a professional name, so the person has to check that.
 pub fn check_preview(offer: &Offer, body: &Value, agreement: &[u8], now: i64) -> Result<Preview> {
     let preview: Preview = serde_json::from_value(body.clone())?;
     ensure!(preview.offer == offer.reference, "it is for another offer");
@@ -517,8 +562,12 @@ pub fn check_preview(offer: &Offer, body: &Value, agreement: &[u8], now: i64) ->
     );
     let planned = &preview.certificate;
     let (from, until) = planned.validity()?;
-    // Also checks that the full name is the two others
-    let names = Names::new(planned.value(GIVEN_NAME), planned.value(SURNAME))?;
+    // The comparison below then also checks that the common name agrees
+    let names = if offer.is_professional() {
+        Names::professional(planned.value(PSEUDONYM))?
+    } else {
+        Names::new(planned.value(GIVEN_NAME), planned.value(SURNAME))?
+    };
     let expected = Planned::new(offer, &names, from, until);
     ensure!(*planned == expected, "the certificate isn't the offer's");
     let longest = offer.manifest.certificate.max_days * DAY;
@@ -542,28 +591,59 @@ pub fn digest(bytes: &[u8]) -> String {
     B64URL.encode(Sha256::digest(bytes))
 }
 
-/// A document's given and family name, as they are certified.
+/// A person's name, as it is certified.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Names {
-    given: String,
-    family: String,
+pub enum Names {
+    /// The given and family name in a document.
+    Legal { given: String, family: String },
+    /// The name that the public knows them by.
+    Professional(String),
 }
 
 impl Names {
     pub fn new(given: &str, family: &str) -> Result<Self> {
-        let names = Self {
+        Self::Legal {
             given: normal(given)?,
             family: normal(family)?,
-        };
-        // The limit of commonName, which is below that of the two others. A
-        // longer name is never cut short.
-        ensure!(names.full().chars().count() <= 64, "the name is too long");
-        Ok(names)
+        }
+        .checked()
+    }
+
+    pub fn professional(name: &str) -> Result<Self> {
+        Self::Professional(normal(name)?).checked()
+    }
+
+    /// The limit of commonName, which is below that of the other
+    /// attributes. A longer name is never cut short.
+    fn checked(self) -> Result<Self> {
+        ensure!(self.full().chars().count() <= 64, "the name is too long");
+        Ok(self)
     }
 
     /// The common name.
     pub fn full(&self) -> String {
-        format!("{} {}", self.given, self.family)
+        match self {
+            Self::Legal { given, family } => format!("{given} {family}"),
+            Self::Professional(name) => name.clone(),
+        }
+    }
+
+    /// The certificate's subject.
+    fn subject(&self) -> Vec<Attribute> {
+        let mut subject = vec![(COMMON_NAME, self.full())];
+        match self {
+            Self::Legal { given, family } => {
+                subject.push((GIVEN_NAME, given.clone()));
+                subject.push((SURNAME, family.clone()));
+            }
+            // Says that it isn't a legal name
+            Self::Professional(name) => subject.push((PSEUDONYM, name.clone())),
+        }
+        let attribute = |(kind, value): (&str, String)| Attribute {
+            kind: kind.into(),
+            value,
+        };
+        subject.into_iter().map(attribute).collect()
     }
 }
 
@@ -637,11 +717,14 @@ mod tests {
     }
 
     fn preview(offer: &Offer) -> Value {
-        let names = Names::new("Zoë", "Specimen").unwrap();
+        preview_for(offer, &Names::new("Zoë", "Specimen").unwrap())
+    }
+
+    fn preview_for(offer: &Offer, names: &Names) -> Value {
         let preview = Preview {
             nonce: "n".into(),
             offer: offer.reference.clone(),
-            certificate: Planned::new(offer, &names, NOW - 300, NOW + 100 * DAY),
+            certificate: Planned::new(offer, names, NOW - 300, NOW + 100 * DAY),
             agreement: AgreementRef {
                 version: offer.manifest.agreement.version.clone(),
                 sha256: offer.manifest.agreement.sha256.clone(),
@@ -747,6 +830,65 @@ mod tests {
             assert!(check(&body).is_err(), "change {n}");
         }
         assert!(check_preview(&offer, &preview(&offer), b"other terms", NOW).is_err());
+    }
+
+    #[test]
+    fn an_offer_for_a_professional_name_shows_no_other() {
+        let manifest = person::professional_manifest("https://ca.example", "did:web:ca.example");
+        assert!(parse(&manifest).unwrap().is_professional());
+        let legal = json!([{ "credential": PHOTO_ID, "path": ["family_name"] }]);
+        type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let changes: Vec<Change> = vec![
+            Box::new(|m| {
+                m.as_object_mut().unwrap().remove("professional_name");
+            }),
+            Box::new(|m| m["professional_name"]["methods"] = json!([])),
+            Box::new(|m| m["professional_name"]["methods"] = json!(["self-declared"])),
+            Box::new(|m| m["professional_name"]["methods"] = json!(["enterprise-ra"])),
+            Box::new(|m| m["professional_name"]["source"] = json!("https://other.example/")),
+            Box::new(|m| m["professional_name"]["claims"] = json!([])),
+            Box::new(|m| m["fields"][0]["sources"] = legal.clone()),
+            Box::new(|m| m["fields"][1]["sources"] = legal.clone()),
+            Box::new(|m| m["fields"][1]["type"] = json!("surname")),
+            Box::new(|m| {
+                let surname = json!({ "type": "surname", "sources": legal });
+                m["fields"].as_array_mut().unwrap().push(surname);
+            }),
+            Box::new(|m| m["fields"][1]["sources"][0]["professional_name"] = json!(false)),
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut changed = manifest.clone();
+            change(&mut changed);
+            assert_ne!(changed, manifest, "change {n} does nothing");
+            assert!(parse(&changed).is_err(), "change {n}");
+        }
+        // Nor does the offer for the name on the ID become one for another
+        let mut other = self::manifest();
+        other["professional_name"] = manifest["professional_name"].clone();
+        assert!(parse(&other).is_err());
+    }
+
+    #[test]
+    fn a_preview_with_another_name_than_the_professional_one_is_refused() {
+        let manifest = person::professional_manifest("https://ca.example", "did:web:ca.example");
+        let offer = parse(&manifest).unwrap();
+        let terms = person::agreement(&offer);
+        let check = |body: &Value| check_preview(&offer, body, terms, NOW);
+        let right = preview_for(&offer, &Names::professional("Stella  Sample").unwrap());
+        assert_eq!(check(&right).unwrap().certificate.name(), "Stella Sample");
+        for (n, value) in [(0, "Zoë Specimen"), (1, "Zoë Specimen"), (1, "")] {
+            let mut body = right.clone();
+            body["certificate"]["subject"][n]["value"] = json!(value);
+            assert!(check(&body).is_err(), "{n} {value}");
+        }
+        let mut body = right.clone();
+        let surname = json!({ "type": "surname", "value": "Specimen" });
+        let subject = body["certificate"]["subject"].as_array_mut().unwrap();
+        subject.push(surname);
+        assert!(check(&body).is_err());
+        // The legal name in full, under this offer
+        assert!(check(&preview(&offer)).is_err());
+        assert!(check_preview(&offer, &right, person::AGREEMENT, NOW).is_err());
     }
 
     #[test]

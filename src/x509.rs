@@ -31,7 +31,7 @@ pub struct LeafInfo {
     pub serial: String,
     pub key: PublicKey,
     /// The subject's attributes in order, as `(type, value)`. The type is
-    /// `commonName`, `givenName`, `surname`, or an OID.
+    /// `commonName`, `givenName`, `surname`, `pseudonym`, or an OID.
     pub subject: Vec<(String, String)>,
     pub subject_der: Vec<u8>,
     pub emails: Vec<String>,
@@ -110,7 +110,11 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
                     oid if *oid == OID_X509_COMMON_NAME => "commonName".into(),
                     oid if *oid == OID_X509_GIVEN_NAME => "givenName".into(),
                     oid if *oid == OID_X509_SURNAME => "surname".into(),
-                    oid => oid.to_id_string(),
+                    oid => match oid.to_id_string() {
+                        // The parser has no constant for it
+                        id if id == "2.5.4.65" => "pseudonym".into(),
+                        id => id,
+                    },
                 };
                 let value = a.as_str().map_err(|e| anyhow!("subject: {e}"))?;
                 Ok((kind, value.to_string()))

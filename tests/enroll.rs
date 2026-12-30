@@ -1587,12 +1587,19 @@ mod person {
         ca: Arc<Ca>,
         id: String,
         cookie: String,
+        /// The last part of the offer's address.
+        offer: &'static str,
     }
 
     impl Page {
         async fn start(ca: &Arc<Ca>) -> Self {
+            Self::start_for(ca, "verified-person").await
+        }
+
+        async fn start_for(ca: &Arc<Ca>, offer: &'static str) -> Self {
             let url = format!("{}/api/persons", ca.origin);
-            let res = ca.http.post(url).json(&json!({})).send().await.unwrap();
+            let body = json!({ "offer": format!("{}/offers/{offer}", ca.origin) });
+            let res = ca.http.post(url).json(&body).send().await.unwrap();
             assert_eq!(res.status(), 200);
             let cookie = res.headers()["set-cookie"].to_str().unwrap().to_string();
             assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
@@ -1601,6 +1608,7 @@ mod person {
                 ca: ca.clone(),
                 id: id.as_str().unwrap().into(),
                 cookie: cookie.split(';').next().unwrap().into(),
+                offer,
             }
         }
 
@@ -1608,6 +1616,21 @@ mod person {
         async fn passed(ca: &Arc<Ca>, specimen: &str) -> Self {
             let page = Self::start(ca).await;
             page.ok("document", json!({ "specimen": specimen })).await;
+            page.ok("presence", presence(true)).await;
+            page
+        }
+
+        /// Up to the check of a professional name.
+        async fn at_name(ca: &Arc<Ca>) -> Self {
+            let page = Self::start_for(ca, "professional-name").await;
+            page.ok("document", json!({ "specimen": "passport" })).await;
+            page
+        }
+
+        /// With all three checks passed, for a professional name.
+        async fn named(ca: &Arc<Ca>) -> Self {
+            let page = Self::at_name(ca).await;
+            page.ok("name", name("stella", true)).await;
             page.ok("presence", presence(true)).await;
             page
         }
@@ -1664,8 +1687,16 @@ mod person {
         json!({ "method": "agent", "values_confirmed": true, "matches": matches })
     }
 
+    fn name(specimen: &str, linked: bool) -> Value {
+        json!({ "specimen": specimen, "method": "account", "linked": linked })
+    }
+
     async fn current_offer(ca: &Ca) -> Offer {
-        let url = format!("{}/offers/verified-person", ca.origin);
+        offer_at(ca, "verified-person").await
+    }
+
+    async fn offer_at(ca: &Ca, name: &str) -> Offer {
+        let url = format!("{}/offers/{name}", ca.origin);
         Offer::fetch(&url).await.unwrap()
     }
 
@@ -1697,7 +1728,7 @@ mod person {
         };
         let (url, offer, key) = (
             page.invitation().await,
-            current_offer(&page.ca).await,
+            offer_at(&page.ca, page.offer).await,
             new_key(),
         );
         let did = key.public().did_key();
@@ -1750,7 +1781,10 @@ mod person {
         let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
         let state: Value = serde_json::from_str(&state).unwrap();
         let kept = &state["certificates"][&cert.serial]["approved"];
-        assert_eq!(kept["document"]["document_number"], "SPECIMEN-P-0001");
+        assert_eq!(
+            kept["evidence"]["document"]["document_number"],
+            "SPECIMEN-P-0001"
+        );
         assert_eq!(kept["approval"]["type"], APPROVAL);
         let der: Vec<u8> = x509::pem_chain(&cert.chain_pem).unwrap().concat();
         let public = ca.get("/api/certificates").await.to_string();
@@ -1760,6 +1794,123 @@ mod person {
         }
         // The checks aren't used again
         page.refused("invitation", json!({})).await;
+    }
+
+    #[tokio::test]
+    async fn a_professional_name_is_certified_and_the_legal_name_stays_private() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::named(&ca).await;
+        let (cert, prompt) = enroll(&page, true).await;
+        let cert = cert.unwrap();
+
+        let (planned, terms) = &prompt.shown[0];
+        assert_eq!(planned.name(), "Stella Sample");
+        assert!(terms.contains("you aren't anonymous"));
+        let leaf = leaf(&cert);
+        planned.check_leaf(&leaf).unwrap();
+        assert_eq!(
+            leaf.subject,
+            [
+                ("commonName", "Stella Sample"),
+                ("pseudonym", "Stella Sample")
+            ]
+            .map(|(kind, value)| (kind.to_string(), value.to_string()))
+        );
+        assert_eq!(
+            leaf.directory_names,
+            std::slice::from_ref(&leaf.subject_der)
+        );
+        assert_eq!(
+            leaf.policies,
+            [policy::SIMULATED_PROFESSIONAL_NAME, policy::TEST_LOA2]
+        );
+
+        // The CA keeps who it is and why it believed the name
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let kept = &state["certificates"][&cert.serial]["approved"]["evidence"];
+        assert_eq!(kept["document"]["family_name"], "Specimen");
+        assert_eq!(kept["name"]["method"], "account");
+        assert!(kept["name"]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("Register"));
+
+        // None of it is in the certificate or anywhere public
+        let der: Vec<u8> = x509::pem_chain(&cert.chain_pem).unwrap().concat();
+        let public = ca.get("/api/certificates").await.to_string();
+        let shown = serde_json::to_string(planned).unwrap();
+        for private in ["Zoë", "Specimen", "SPECIMEN", "Register", "Passport"] {
+            assert!(!public.contains(private) && !shown.contains(private));
+            assert!(!der.windows(private.len()).any(|w| w == private.as_bytes()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_professional_name_needs_public_evidence_and_a_link_to_the_person() {
+        let ca = Arc::new(Ca::start().await);
+        let page = Page::start_for(&ca, "professional-name").await;
+        // Who the person is comes first
+        page.refused("name", name("stella", true)).await;
+        page.ok("document", json!({ "specimen": "passport" })).await;
+        assert_eq!(page.view().await["step"], "name");
+        page.refused("presence", presence(true)).await;
+        page.refused("invitation", json!({})).await;
+
+        // Names nobody gets, even when linked. Another can still be tried.
+        for (specimen, why) in [
+            ("unknown", "independent"),
+            ("title", "title"),
+            ("group", "group"),
+            ("mine", "specimen"),
+        ] {
+            let error = page.refused("name", name(specimen, true)).await;
+            assert!(error.contains(why), "{specimen}: {error}");
+        }
+        // Not on the applicant's word, nor by an organization's records
+        for method in ["self-declared", "enterprise-ra", ""] {
+            let mut check = name("stella", true);
+            check["method"] = json!(method);
+            page.refused("name", check).await;
+        }
+        page.refused("invitation", json!({})).await;
+
+        // A name that turns out to be somebody else's ends it
+        page.ok("name", name("stella", false)).await;
+        let view = page.view().await;
+        assert_eq!(view["step"], "failed");
+        assert!(view["person"]["document"].is_null());
+        page.refused("name", name("stella", true)).await;
+        page.refused("presence", presence(true)).await;
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        assert!(!state.contains("Stella") && !state.contains("Specimen"));
+
+        // Once checked, neither the name nor the person can be swapped
+        let page = Page::at_name(&ca).await;
+        page.ok("name", name("stella", true)).await;
+        page.refused("name", name("stella", true)).await;
+        page.refused("document", json!({ "specimen": "licence" }))
+            .await;
+        assert_eq!(page.view().await["step"], "presence");
+    }
+
+    #[tokio::test]
+    async fn the_checks_for_one_offer_are_not_for_the_other() {
+        let ca = Arc::new(Ca::start().await);
+        // The name on the ID needs no professional name, and takes none
+        let page = Page::start(&ca).await;
+        page.ok("document", json!({ "specimen": "passport" })).await;
+        page.refused("name", name("stella", true)).await;
+
+        for (page, other) in [
+            (Page::named(&ca).await, "verified-person"),
+            (Page::passed(&ca, "passport").await, "professional-name"),
+        ] {
+            let mut hand = Hand::new(&page.invitation().await).await;
+            let request = hand.request(&offer_at(&ca, other).await);
+            assert_eq!(code_of(&hand.ask(request).await), problem::OFFER_CHANGED);
+        }
+        assert_eq!(issued(&ca).await, 0);
     }
 
     #[tokio::test]
@@ -1826,6 +1977,7 @@ mod person {
             assert_eq!(stranger.view().await["error"], "no such enrollment");
             for (action, body) in [
                 ("document", json!({ "specimen": "licence" })),
+                ("name", name("stella", true)),
                 ("presence", presence(true)),
                 ("invitation", json!({})),
                 ("confirm", json!({ "fingerprint": "" })),
@@ -2066,7 +2218,12 @@ mod person {
         let mut inner = Arc::into_inner(ca).unwrap();
         inner.restart(|_| {}).await;
         ca = Arc::new(inner);
-        let page = Page { ca, id, cookie };
+        let page = Page {
+            ca,
+            id,
+            cookie,
+            offer: "verified-person",
+        };
         let view = page.view().await;
         assert_eq!(view["step"], "failed");
         assert!(view["error"].as_str().unwrap().contains("restarted"));
@@ -2086,20 +2243,25 @@ mod person {
         let did = on.get("/.well-known/did.json").await;
         assert_eq!(
             service(&did),
-            json!([format!("{}/offers/verified-person", on.origin)])
+            json!([
+                format!("{}/offers/verified-person", on.origin),
+                format!("{}/offers/professional-name", on.origin)
+            ])
         );
 
         let off = Ca::start_offering(None, false).await;
         assert!(service(&off.get("/.well-known/did.json").await).is_null());
-        assert!(off.get("/api/ca").await["offer"].is_null());
+        assert_eq!(off.get("/api/ca").await["offers"], json!([]));
         for path in [
             "/offers/verified-person",
             "/offers/verified-person/agreement.txt",
+            "/offers/professional-name",
         ] {
             let res = off.http.get(format!("{}{path}", off.origin)).send().await;
             assert_eq!(res.unwrap().status(), 404, "{path}");
         }
-        assert_eq!(off.post("/api/persons", json!({})).await.0, 400);
+        let body = json!({ "offer": format!("{}/offers/verified-person", off.origin) });
+        assert_eq!(off.post("/api/persons", body).await.0, 400);
         let offer = current_offer(&on).await;
         let mut hand = Hand::new(&off.public_invitation().await).await;
         let request = hand.request(&offer);

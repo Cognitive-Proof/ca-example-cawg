@@ -20,7 +20,7 @@ when given a key; without one, codes are kept at `/outbox`.
 | **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
 | **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
 | **A DID** (`/did`) | A person's certificate that names their DID instead of an email. The CA checks that the DID lists the key. |
-| **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). |
+| **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). `/person/professional-name` gives one with a [stage name or pen name](#a-professional-name-simulated). |
 | **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
 | **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
 | **Transparency** | `/certificates` lists everything issued. |
@@ -35,6 +35,7 @@ Certificate policies (UUID-based `2.25` OIDs, so they need no registration):
 | A person's DID | `2.25.145964719859212272442591061616656573491` |
 | did:web (agents) | `2.25.111539598291638641373769653813166272438` |
 | Verified person, simulated checks | `2.25.237087004300041070492703855713898406060` |
+| Professional name, simulated checks | `2.25.324397068504050875702893147184201921135` |
 
 A person's certificate also has the policy of its **test level of assurance**. CAWG hasn't assigned identifiers for its levels, so these are this CA's own
 and mean nothing elsewhere. A service's certificate has none.
@@ -42,7 +43,7 @@ and mean nothing elsewhere. A service's certificate has none.
 | Level | The certificate names | The CA checked | OID |
 |---|---|---|---|
 | LOA1 | One of an email or a DID | Control of it, and not who the person is | `2.25.85277637488476816084708512485454571906` |
-| LOA2 | A person's full, given and family name | A photo ID and the person's presence, both simulated | `2.25.122524257058307336574232866780391933376` |
+| LOA2 | A person's full, given and family name, or their [professional name](#a-professional-name-simulated) | A photo ID and the person's presence, and for a professional name also that it's theirs, all simulated | `2.25.122524257058307336574232866780391933376` |
 
 A renewal keeps the policy of the certificate it renews, and renewal without new proofing stops
 two years after the identity was last proofed.
@@ -68,7 +69,7 @@ DID keys and `data/state.json`.
 | `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` and must allow an intermediate. It signs only the intermediate, made in `DATA_DIR/pki`, and `/root.crl`. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
 | `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
-| `SIMULATED_PERSON` | | `1` turns on the [verified person](#a-verified-person-simulated) offer. For testing only. |
+| `SIMULATED_PERSON` | | `1` turns on the [verified person](#a-verified-person-simulated) and [professional name](#a-professional-name-simulated) offers. For testing only. |
 | `EMAIL_FROM` | `NotSSL Example <onboarding@resend.dev>` | The sender for Resend. Its domain must be verified in your Resend account. |
 
 For live front-end editing, run `npm run dev` in `web/` (port 4014; the API and DIDComm are
@@ -166,8 +167,27 @@ SIMULATED_PERSON=1 cargo run
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --offer http://localhost:4011/offers/verified-person --root <root fingerprint>
 ```
 
-Limits: these certificates aren't renewed. Sign-off identifies people by email so far, so it doesn't accept them yet. Like all others, they are listed at
-`/certificates`, name included. A real CA would replace `check_document` and `check_presence` in `src/person.rs`.
+Limits: these certificates aren't renewed. In a Sign-off the person is identified by the key's `did:key`, and the name is only shown. Like all others, they are listed at
+`/certificates`, name included. A real CA would replace `check_document`, `check_name` and `check_presence` in `src/person.rs`.
+
+## A professional name (simulated)
+
+`SIMULATED_PERSON=1` also turns on `/person/professional-name`, for people who publish under a stage name or pen name. The certificate shows that name **instead of** the legal name:
+
+| | Name on the ID | Professional name |
+|---|---|---|
+| Offer | `/offers/verified-person` | `/offers/professional-name` |
+| Subject | `CN`, `givenName`, `surname` | `CN` and `pseudonym` (`2.5.4.65`), both the professional name |
+| Legal name | Public | Only in the CA's records |
+
+The checks are those above, with one more between the ID and the presence check. It is **simulated** too, with four made-up names:
+
+1. The public has to know somebody by the name, from evidence that the applicant doesn't control. The page refuses a name only the applicant uses, one with an unverified title, and
+   the name of a group.
+2. The name has to be this person's: an organization that knows both names confirms it, or they control a website or account that the evidence names. You choose
+   the outcome. If it isn't theirs, the enrollment ends and the checks are deleted.
+
+Use a separate key for each name, which this CA requires anyway. The person isn't anonymous: the CA knows who they are, and an end date that comes from the ID shows when it expires.
 
 ## Layout
 
@@ -176,7 +196,7 @@ Limits: these certificates aren't renewed. Sign-off identifies people by email s
 | `src/didcomm/` | The DIDComm v2 agent, on Open Wallet Tauri's `owt-agent` (envelopes, DIDs, Out-of-Band 2.0, transports): an invitation per enrollment, the CA's `did:web` document, and `did:key` message proofs in attachments. |
 | `src/enroll.rs` | The CA's side: one task per invitation runs `request` → `challenge` → `response` → (`status`) → `issue` → `ack`, or `revoke`. Also the web enrollment. |
 | `src/offer.rs` | Reading an offer, and checking a preview and a certificate against it. The CA and the wallet both use it. |
-| `src/person.rs` | The verified-person offer, the specimen IDs and the simulated checks. |
+| `src/person.rs` | The offers for a verified person and a professional name, the specimens and the simulated checks. |
 | `src/wallet.rs` | The applicant's side, used by `enroll-wallet` and the tests: CSR, proofs, chain checks. |
 | `src/ca.rs`, `src/x509.rs` | Root, leaf issuance, certificate policies and the CRL (rcgen); CSR, leaf and chain checks (x509-parser). |
 | `src/http.rs` | JSON API, DIDComm HTTP and WebSocket endpoints, public CA files, the front end. |
@@ -201,6 +221,7 @@ The end-to-end tests cover:
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
 - a person's DID, as `did:key` and `did:web`, one that doesn't list the key or can't be read, and its renewal;
+- a professional name: the names and proofs that are refused, and the legal name staying out of everything public
 - a verified person: the exact certificate that was approved, its end with the ID, failed and missing checks, another browser, a wrong or missing approval,
   a request for another offer, a restart, and the offer being off by default;
 - the DID document and Discover Features;

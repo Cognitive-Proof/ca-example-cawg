@@ -8,8 +8,8 @@ for an official namespace.)
 
 **Draft revision 3.** See [common conventions and migration](cawg-didcomm-common-1.0.md). Examples omit some required envelope fields and proofs.
 
-**Implementation:** the example implementation covers `enrollment`, `email-code`, `did`, `did-web` and renewal. For testing it also has one
-[offer](#offers), with its preview and approval: a verified person, whose photo ID and presence check are simulated. The format of an offer is the
+**Implementation:** the example implementation covers `enrollment`, `email-code`, `did`, `did-web` and renewal. For testing it also has two
+[offers](#offers), with their preview and approval: a person's name from a photo ID, and a [professional name](#professional-name). All of their checks are simulated. The format of an offer is the
 [enrollment manifest](cawg-cert-enrollment-manifest-1.0.md), a first draft.
 
 ## Purpose
@@ -150,7 +150,7 @@ before the `request`, so it needs no messages of its own:
 1. The person opens the offer's `page`, from the wallet or directly. The page shows the CA's domain, the offer, what it will ask for, what becomes public and
    what the CA keeps. If the offer accepts several documents, the person chooses.
 2. The person presents the document, as in [licence](#licence-on-the-page) or [government photo ID](#government-photo-id-on-the-page). A failure ends it. Never accept an uploaded image or an earlier capture.
-3. The CA checks that the person is the one on the document, as in [presence check](#presence-check). Without a positive result there is no invitation.
+3. If the offer is for a [professional name](#professional-name), the CA checks that. Then it checks that the person is the one on the document, as in [presence check](#presence-check). Without a positive result there is no invitation.
 4. The page shows a single-use invitation, in this browser session only, valid for at most 30 minutes. It is bound to the result and to the offer's `id`, `version` and `sha256`.
 5. The wallet uses the invitation's `id` as `pthid`. The CA refuses a request with a different offer (`…offer-changed`) or no valid check (`…enrollment-not-found`).
 6. The challenge names the accepted document by its query id, in `page`. Its `method` is `enrollment`, or `presentation` when other credentials are still needed.
@@ -214,6 +214,46 @@ check ends the enrollment with `…proofing-failed`.
   encrypted presentation of that credential, and is deleted like the rest.
 
 A renewal that reuses the identity evidence doesn't repeat this. Fresh identity evidence does.
+
+#### Professional name
+
+An offer can be for a [professional name](cawg-cert-enrollment-manifest-1.0.md#professional-names), such as a stage name or pen name, that the certificate shows instead of the legal name
+*(proposed, in a policy change that isn't filed yet)*. The person enters it on the offer's `page`, in the same browser session, after the CA has checked their identity evidence and before the
+[presence check](#presence-check). The CA MUST establish all three of these:
+
+1. **Who the person is**, exactly as for a certificate with their legal name, presence check included.
+2. **That the public knows someone by this name.** The evidence is independent of the applicant and was public before they asked: published credits, an entry in a name registry such as
+   [ISNI](https://isni.org/), or registration with a collective management organization. A page or an account of the applicant's own isn't independent.
+3. **That the applicant is that person**, by one of the offer's `methods`:
+
+| Method | The check |
+|---|---|
+| `confirmation` | An organization that knows both names confirms that they are the same person's. Reach it by a reliable method of communication that the CA found itself, never by contact details from the applicant |
+| `account` | The applicant publishes a random value of the CA's, valid for this enrollment only, on a website or account that the evidence of step 2 names as belonging to the person known by the name |
+| `enterprise-ra` | The organization's authorization has the name, and says that its records show the person works under it |
+
+The applicant's word, a name that matches, or an account that the evidence doesn't name MUST NOT be enough, alone or together.
+
+**Refuse** (`…proofing-failed`) a name that:
+
+- imitates another person or organization, or otherwise misleads about who signs;
+- contains or suggests a title, qualification, office or affiliation the CA hasn't verified;
+- is the name of a group, or one that several people share as if they were one;
+- the CA knows somebody else is genuinely known by too, unless the certificate has other verified information that tells them apart.
+
+**Keep the legal name out.** The certificate MUST NOT contain it anywhere, except for a part that the professional name itself contains. That covers the subject, a `directoryName`, an email and a DID. The same goes
+for anything public the CA has about the certificate, such as a list of what it issued. Before the invitation or, without one, before the `preview`, the page MUST say:
+
+- that the CA knows the legal name, keeps it with the evidence, and may have to disclose it: this isn't anonymity;
+- that an email, a DID or an organization the person puts in the certificate can lead to their legal name, and that an end date taken from a document shows when it expires.
+
+A certificate with this name says who the public knows the signer as. It isn't evidence that nobody else may use the name.
+
+- Record the name, the evidence, the method, the time, the outcome and who checked it, together with the identity records. None of it goes into a DIDComm message, except the name in the `preview` and the certificate.
+- A confirmation can take longer than the browser session. The enrollment then ends. The CA can use the outcome in a later one if that establishes the same person, by given name, family
+  name and birth date from their identity evidence, and the presence check passes again.
+- The age limit is that for the person's identity, counted from the check of the name.
+- If the CA learns that the person wasn't known by the name, or that it misleads as above, the certificate is [inaccurate](#changes-after-issuance).
 
 ## Message flow
 
@@ -651,6 +691,7 @@ A certificate that names an organization is valid only while the affiliation las
 - If the CA learns that a DID in the certificate no longer lists the key, or has been deactivated, the
   certificate is inaccurate and the same 5 days apply *(proposed, [#20](https://github.com/decentralized-identity/cawg-certificate-policy/pull/20))*. The wallet SHOULD warn before the person
   removes that key from their DID document.
+- If the CA learns that a [professional name](#professional-name) was never the person's, or misleads, the same applies.
 
 ### `decline`
 `type: …/decline`. Body: `{ "reason"? }`. Either party abandons the enrollment, at any time before `issue`.
@@ -686,6 +727,7 @@ identity. Otherwise require a fresh enrollment without renewal privileges.
 - A certificate that names only a `did:key` can't be renewed: a new key is another DID, so another identity (`…renewal-refused`). The person enrolls
   again, and [Sign-off](cawg-signoff-1.0.md#principal-identifier) then knows them by the new DID.
 - Any other DID MUST already list the new key. The CA [checks](#checking-a-did) it again at every renewal: `method: "renewal"` never skips that.
+- A renewal keeps a [professional name](#professional-name) only while both the identity and the name are within their age limit. Another name is another identity.
 - Renewing a certificate that was issued under an offer needs an offer, with a new preview and approval. Anything that can end, such as an affiliation,
   an authorization or an accreditation, needs fresh proof.
 - Count the age from the original check, never from an earlier renewal. Each CA sets its limit: the test CA one year from enrollment, as
@@ -749,6 +791,8 @@ UI flow, not a protocol change.
 - **Relayed document:** somebody could get another person to present their document, and their face, for a session that isn't theirs. The
   [page rules](#documents-on-the-cas-page) are there for that, not the fingerprint or the presence check. For a licence they rest on the bound web origin. A photo ID has no such binding, so
   a fake page that passes live video on is only countered by the warning and by detecting injected video.
+- **Somebody else's stage name:** a real ID and a real face say nothing about who performs under a name. The [check](#professional-name) therefore needs evidence that the applicant doesn't
+  control, and a link from that evidence to them. It is the weakest where the only link is an account, since accounts are sold and taken over.
 - **Forged document:** a photo ID carries no signature. Examination over a camera misses good forgeries that an agent with the card in hand could find.
 - **Invitation theft (`enrollment`, documents):** the invitation is single-use and short-lived, shown only in
   the enrolled person's browser session, and the person confirms the key fingerprint on that page.

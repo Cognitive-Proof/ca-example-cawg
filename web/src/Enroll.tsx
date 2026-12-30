@@ -47,7 +47,7 @@ function OtherWays() {
   const [offered, setOffered] = useState(false);
   useEffect(() => {
     api.ca().then(
-      (ca) => setOffered(!!ca.offer),
+      (ca) => setOffered(ca.offers.length > 0),
       () => {},
     );
   }, []);
@@ -56,7 +56,7 @@ function OtherWays() {
       The email becomes public in everything you sign. Rather not? <a href="/did">Use a DID</a>
       {offered && (
         <>
-          , or <a href="/person">your name from a photo ID</a> (simulated)
+          , or <a href="/person">your name from a photo ID</a> or <a href="/person/professional-name">a stage name</a> (both simulated)
         </>
       )}
       .

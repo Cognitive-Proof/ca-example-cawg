@@ -257,7 +257,7 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 Each comes as a Report Problem 2.0 message, `{ "code", "comment" }`, with `pthid` = the request
 id. Show the person the `comment`.
 
-A verified person's certificate (LOA2, simulated) also needs an offer, a `preview` and an `approval`,
+A certificate with a verified person's name or professional name (LOA2, simulated) also needs an offer, a `preview` and an `approval`,
 which this guide and the copy of the protocol in `docs/` don't cover yet. See the README, `src/wallet.rs`
 and [the current draft](https://github.com/Cognitive-Proof/did-com-o-tron/pull/11).
 

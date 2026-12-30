@@ -29,7 +29,7 @@ use crate::{
     mail::Resend,
     now_secs,
     offer::{self, AgreementRef, Offer, Planned, Preview},
-    person::{self, Document, Presence},
+    person::{self, Evidence},
     protocol::{
         self, problem, Method, Profile, ACK, APPROVAL, CHALLENGE, DECLINE, ISSUE, PREVIEW,
         PROBLEM_REPORT, REQUEST, RESPONSE, REVOKE, STATUS,
@@ -70,8 +70,8 @@ pub struct Service {
     pub origin: String,
     /// Sends email when set; otherwise email only goes to the outbox.
     pub resend: Option<Resend>,
-    /// The offer for a verified person, if it is on.
-    pub offer: Option<Offer>,
+    /// The offers for a verified person, if they are on.
+    pub offers: Vec<Offer>,
     http: reqwest::Client,
 }
 
@@ -121,7 +121,7 @@ impl Service {
         store: Store,
         origin: &str,
         resend: Option<Resend>,
-        offer: Option<Offer>,
+        offers: Vec<Offer>,
     ) -> Arc<Self> {
         let http = web::client();
         Arc::new(Self {
@@ -130,7 +130,7 @@ impl Service {
             store,
             origin: origin.trim_end_matches('/').to_string(),
             resend,
-            offer,
+            offers,
             http,
         })
     }
@@ -160,7 +160,7 @@ impl Service {
     }
 
     /// The `serviceEndpoint` of the CA's `CawgCertificateAuthority` service.
-    pub fn ca_service(roots: &[String], origin: &str, offer: Option<&Offer>) -> Value {
+    pub fn ca_service(roots: &[String], origin: &str, offers: &[Offer]) -> Value {
         let mut service = json!({
             "roots": roots,
             "profiles": ["participant", "agent"],
@@ -174,9 +174,12 @@ impl Service {
                 policy::DID_WEB: "did-web",
             }
         });
-        if let Some(offer) = offer {
-            service["offers"] = json!([offer.reference.id]);
-            service["policies"][policy::SIMULATED_PERSON] = json!("enrollment");
+        if !offers.is_empty() {
+            service["offers"] = offers.iter().map(|o| json!(o.reference.id)).collect();
+        }
+        for offer in offers {
+            // The first is the offer's own, as opposed to its level
+            service["policies"][&offer.manifest.certificate.policies[0]] = json!("enrollment");
         }
         service
     }
@@ -505,8 +508,7 @@ struct Request {
 
 struct Checked {
     offer: Offer,
-    document: Document,
-    presence: Presence,
+    evidence: Evidence,
 }
 
 /// The certificate the person approved, and how.
@@ -797,8 +799,7 @@ impl Conn {
             revoked: None,
             approved: approval.zip(req.offer).map(|(approval, checked)| Approved {
                 offer: checked.offer.reference,
-                document: checked.document,
-                presence: checked.presence,
+                evidence: checked.evidence,
                 preview: approval.preview,
                 approval: approval.message,
             }),
@@ -866,9 +867,10 @@ impl Conn {
         from: &str,
         response: &Message,
     ) -> Result<Approval, Stop> {
-        let (offer, document) = (&checked.offer, &checked.document);
+        let (offer, evidence) = (&checked.offer, &checked.evidence);
+        let document = &evidence.document;
         let now = now_secs();
-        let names = match document.names() {
+        let names = match person::names(document, evidence.name.as_ref()) {
             Ok(names) => names,
             Err(e) => return refuse(problem::PROOFING_FAILED, format!("{e:#}")),
         };
@@ -898,7 +900,7 @@ impl Conn {
             .message(PREVIEW, preview.clone())
             .expires_time(deadline.max(0) as u64)
             .attach(
-                Attachment::base64("agreement", person::AGREEMENT)
+                Attachment::base64("agreement", person::agreement(offer))
                     .media_type(protocol::AGREEMENT_MEDIA_TYPE),
             );
         let mut message = self.address(message).await?;
@@ -1178,8 +1180,10 @@ impl Conn {
     ) -> Result<Request, Stop> {
         let body = &msg.body;
         let now = now_secs();
-        let offer = self.svc.offer.as_ref().filter(|o| o.is_open(now));
-        let Some(offer) = offer.filter(|o| body["offer"]["id"] == o.reference.id.as_str()) else {
+        let offer = self
+            .svc
+            .offer(body["offer"]["id"].as_str().unwrap_or_default());
+        let Some(offer) = offer.ok().filter(|o| o.is_open(now)) else {
             return refuse(problem::UNSUPPORTED_OFFER, "this CA has no such offer");
         };
         if body["offer"] != json!(offer.reference) {
@@ -1225,12 +1229,11 @@ impl Conn {
                 && e.invitation_id.as_ref() == Some(&self.invitation_id)
                 && now <= e.invitation_expires;
             let p = e.person.as_mut().filter(|_| ours)?;
-            let document = p.usable(now)?.clone();
-            let presence = p.presence.clone()?;
+            let evidence = p.usable(now)?;
             p.requested = true;
-            Some((p.offer.clone(), document, presence))
+            Some((p.offer.clone(), evidence))
         })?;
-        let Some((shown, document, presence)) = checked else {
+        let Some((shown, evidence)) = checked else {
             return missing();
         };
         if shown != offer.reference {
@@ -1249,8 +1252,7 @@ impl Conn {
             renews: None,
             offer: Some(Checked {
                 offer: offer.clone(),
-                document,
-                presence,
+                evidence,
             }),
         })
     }

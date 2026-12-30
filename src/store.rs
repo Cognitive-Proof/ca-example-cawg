@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::{
     now_secs,
     offer::OfferRef,
-    person::{Document, PersonCheck, Presence},
+    person::{Evidence, PersonCheck},
     protocol::{Method, Profile},
 };
 
@@ -90,7 +90,7 @@ pub struct Enrollment {
     pub code_expires: i64,
     pub code_attempts: u32,
     /// The mailbox is verified: the code was entered on the website. For a
-    /// person, both checks passed.
+    /// person, all checks passed.
     pub verified: bool,
     /// The single-use invitation bound to this enrollment.
     pub invitation_id: Option<String>,
@@ -142,8 +142,7 @@ impl Enrollment {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Approved {
     pub offer: OfferRef,
-    pub document: Document,
-    pub presence: Presence,
+    pub evidence: Evidence,
     /// The preview's body: the certificate and the agreement.
     pub preview: Value,
     /// The wallet's `approval`, with its proof.

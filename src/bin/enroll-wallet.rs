@@ -247,8 +247,15 @@ fn show_offer(offer: &Offer) {
     if m.test {
         println!("  TEST: this isn't a real certificate authority's certificate.");
     }
-    println!("  Public:   your given and family name, as your ID has them");
-    println!("  Private:  the ID's issuer, number and dates, and how you were checked");
+    if offer.is_professional() {
+        println!("  Public:   the name the public knows you by, such as a stage name");
+        println!("  Private:  your legal name, the rest of your ID, and how you were checked");
+        println!("            You aren't anonymous: the CA knows who you are. The end date can");
+        println!("            show when your ID expires.");
+    } else {
+        println!("  Public:   your given and family name, as your ID has them");
+        println!("  Private:  the ID's issuer, number and dates, and how you were checked");
+    }
     println!("  Records:  {}", m.records.summary);
     println!(
         "  Lasts:    {} days, or until your ID expires",

@@ -1,10 +1,19 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, sh, type CaInfo, type Enrollment, type IdDocument, type Invitation } from "./api";
+import { api, sh, type CaInfo, type Enrollment, type IdDocument, type Invitation, type ProfessionalName } from "./api";
 import { Confirm, Issued } from "./Enroll";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
-const STEPS = ["ID", "Presence", "Connect wallet", "Confirm key", "Approve", "Certificate"];
-const STEP_INDEX: Partial<Record<Enrollment["step"], number>> = { document: 0, presence: 1, connect: 2, confirm: 3, issuing: 4, issued: 6 };
+type Step = Enrollment["step"];
+const STEPS: [Step, string][] = [
+  ["document", "ID"],
+  ["name", "Name"],
+  ["presence", "Presence"],
+  ["connect", "Connect wallet"],
+  ["confirm", "Confirm key"],
+  ["issuing", "Approve"],
+  ["issued", "Certificate"],
+];
+const METHODS: Record<string, string> = { confirmation: "Confirmed by a label or publisher", account: "Control of their website or account" };
 const KINDS: Record<string, string> = { passport: "Passport", "driving-licence": "Driving licence", "identity-card": "Identity card" };
 
 function Simulated() {
@@ -16,51 +25,70 @@ function Simulated() {
   );
 }
 
-/** /person: what the offer is, before anything is asked. */
-export function PersonStart() {
+/** /person and /person/professional-name: what the offer is, before anything is asked. */
+export function PersonStart({ professional }: { professional: boolean }) {
   const [ca, setCa] = useState<CaInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     api.ca().then(setCa, (e) => setError(String(e.message)));
   }, []);
+  const offer = ca?.offers.find((o) => o.professional === professional);
   const start = async () => {
+    if (!offer) return;
     setBusy(true);
     try {
-      const { id } = await api.createPerson();
+      const { id } = await api.createPerson(offer.id);
       location.href = `/person/${id}`;
     } catch (e) {
       setError(String((e as Error).message));
       setBusy(false);
     }
   };
-  const offer = ca?.offer;
   return (
-    <FlowShell eyebrow="Verified person" title="Get a certificate with your name">
+    <FlowShell
+      eyebrow={professional ? "Professional name" : "Verified person"}
+      title={professional ? "Get a certificate with your stage name or pen name" : "Get a certificate with your name"}
+    >
       <div className="layout single">
         <div className="card">
           {error && <div className="notice error">{error}</div>}
           {ca && !offer && <p>This CA doesn't offer certificates for a verified person.</p>}
-          {offer && (
+          {ca && offer && (
             <>
               <h2>{offer.title}</h2>
               <p className="lead">
-                {new URL(ca.origin).host} checks a government photo ID and that you're the person on it. Then it certifies a key in your wallet.
+                {new URL(ca.origin).host} checks a government photo ID{professional && ", that the public knows you by your stage name or pen name,"} and that you're the
+                person on it. Then it certifies a key in your wallet.
               </p>
               <Simulated />
               <h3>What everyone can see</h3>
               <ul className="bullets">
-                <li>
-                  <strong>Your given and family name</strong>, as your ID has them. They're in every file you sign, and can't be taken back from files
-                  you've shared.
-                </li>
+                {professional ? (
+                  <li>
+                    <strong>Your stage name or pen name</strong>, marked as a pseudonym. It's in every file you sign, and can't be taken back from files
+                    you've shared.
+                  </li>
+                ) : (
+                  <li>
+                    <strong>Your given and family name</strong>, as your ID has them. They're in every file you sign, and can't be taken back from files
+                    you've shared.
+                  </li>
+                )}
                 <li>
                   <strong>The certificate's dates.</strong> It lasts {offer.max_days} days, or until your ID expires if that's sooner.
+                  {professional && " So the end date can show when your ID expires."}
                 </li>
                 <li>This CA also lists every certificate it issues on a public page.</li>
               </ul>
               <h3>What only the CA sees</h3>
               <ul className="bullets">
+                {professional && (
+                  <li>
+                    <strong>Your legal name</strong>, and the evidence that ties it to the other one. This isn't anonymity: the CA knows who you are, and may
+                    have to disclose it.
+                  </li>
+                )}
                 <li>The ID's type, issuer, number and dates, and how the checks went. No email is asked for.</li>
                 <li>{offer.records}</li>
               </ul>
@@ -72,6 +100,13 @@ export function PersonStart() {
                   Start
                 </button>
               </div>
+              <p className="small">
+                {professional ? (
+                  <a href="/person">Use the name on my ID instead</a>
+                ) : (
+                  <a href="/person/professional-name">I publish under a stage name or pen name</a>
+                )}
+              </p>
             </>
           )}
         </div>
@@ -100,18 +135,21 @@ export function PersonPage({ id }: { id: string }) {
       </FlowShell>
     );
   }
-  const step = STEP_INDEX[e.step];
+  const steps = STEPS.filter(([step]) => step !== "name" || person.professional);
+  // After the certificate every step is done
+  const step = e.step === "issued" ? steps.length : steps.findIndex(([step]) => step === e.step);
   return (
     <FlowShell
-      eyebrow={person.name ?? "Verified person"}
-      title={e.step === "issued" ? "Your certificate is ready" : "Get a certificate with your name"}
-      steps={step === undefined ? undefined : STEPS}
-      current={step}
+      eyebrow={person.name ?? (person.professional ? "Professional name" : "Verified person")}
+      title={e.step === "issued" ? "Your certificate is ready" : `Get a certificate with your ${person.professional ? "professional name" : "name"}`}
+      steps={step < 0 ? undefined : steps.map(([, label]) => label)}
+      current={step < 0 ? undefined : step}
     >
       <div className="layout single">
         <div>
           {e.step === "document" && <ChooseDocument e={e} onDone={refresh} />}
-          {e.step === "presence" && person.document && <PresenceStep id={e.id} document={person.document} onDone={refresh} />}
+          {e.step === "name" && <ChooseName e={e} onDone={refresh} />}
+          {e.step === "presence" && person.document && <PresenceStep id={e.id} document={person.document} name={person.professional_name} onDone={refresh} />}
           {e.step === "connect" && <ConnectWallet e={e} />}
           {e.step === "confirm" && <Confirm e={e} onDone={refresh} onRefuse={() => api.abandon(e.id).then(refresh)} />}
           {e.step === "issuing" && (
@@ -136,7 +174,7 @@ export function PersonPage({ id }: { id: string }) {
                 It stopped: {e.error ?? "the checks weren't passed"}. The result of the checks was deleted, so a new try starts with the ID.
               </p>
               <div className="actions">
-                <a className="button" href="/person">
+                <a className="button" href={person.professional ? "/person/professional-name" : "/person"}>
                   Start again
                 </a>
               </div>
@@ -189,7 +227,7 @@ function ChooseDocument({ e, onDone }: { e: Enrollment; onDone: () => void }) {
       <p className="lead">A real CA would look at your ID live, through your camera. Here, choose a specimen.</p>
       <Simulated />
       <div className="notice">
-        This ID will be used for a certificate that signs in that person's name. If somebody else asked you to do this, stop.
+        This ID will be used for a certificate that signs in that person's name{e.person?.professional && ", or the name they publish under"}. If somebody else asked you to do this, stop.
       </div>
       {error && <div className="notice error">{error}</div>}
       <form onSubmit={submit}>
@@ -217,7 +255,82 @@ function ChooseDocument({ e, onDone }: { e: Enrollment; onDone: () => void }) {
   );
 }
 
-function PresenceStep({ id, document, onDone }: { id: string; document: IdDocument; onDone: () => void }) {
+function ChooseName({ e, onDone }: { e: Enrollment; onDone: () => void }) {
+  const [chosen, setChosen] = useState("");
+  const [method, setMethod] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const check = async (linked: boolean) => {
+    setError(null);
+    try {
+      await api.checkName(e.id, { specimen: chosen, method, linked });
+      onDone();
+    } catch (err) {
+      setError(String((err as Error).message));
+    }
+  };
+  const ready = chosen !== "" && method !== "";
+  return (
+    <div className="card">
+      <h2>Which name does the public know you by?</h2>
+      <p className="lead">
+        A real CA would look for independent evidence of the name, from before you asked. Then it would check that the name is yours. Here, choose a
+        specimen.
+      </p>
+      <Simulated />
+      <fieldset className="choices">
+        <legend>Specimen name</legend>
+        {(e.person?.names ?? []).map((n) => (
+          <label className="choice" key={n.id}>
+            <input type="radio" name="stage-name" checked={chosen === n.id} onChange={() => setChosen(n.id)} />
+            <span>
+              <strong>{n.name}</strong>
+              <span>{n.evidence}</span>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <fieldset className="choices">
+        <legend>How can the CA tell that the name is yours?</legend>
+        <label className="choice">
+          <input type="radio" name="link" checked={method === "confirmation"} onChange={() => setMethod("confirmation")} />
+          <span>
+            <strong>Someone who knows both names confirms it</strong>
+            <span>A label, publisher or rights organization, which the CA contacts itself.</span>
+          </span>
+        </label>
+        <label className="choice">
+          <input type="radio" name="link" checked={method === "account"} onChange={() => setMethod("account")} />
+          <span>
+            <strong>I control the website or account in the evidence</strong>
+            <span>You'd publish a code there. A page that the evidence doesn't name isn't enough.</span>
+          </span>
+        </label>
+      </fieldset>
+      <div className="notice">Your legal name stays with the CA and isn't in the certificate. You aren't anonymous to the CA.</div>
+      {error && <div className="notice error">{error}</div>}
+      <div className="actions">
+        <button className="secondary" disabled={!ready} onClick={() => check(false)}>
+          Simulate: it's not theirs
+        </button>
+        <button disabled={!ready} onClick={() => check(true)}>
+          Simulate: it's theirs
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PresenceStep({
+  id,
+  document,
+  name,
+  onDone,
+}: {
+  id: string;
+  document: IdDocument;
+  name: ProfessionalName | null;
+  onDone: () => void;
+}) {
   const [confirmed, setConfirmed] = useState(false);
   const [method, setMethod] = useState("");
   const [consent, setConsent] = useState(false);
@@ -237,6 +350,12 @@ function PresenceStep({ id, document, onDone }: { id: string; document: IdDocume
       <h2>Is this you?</h2>
       <p className="lead">First check what was read from the ID. Then you're compared with its photo.</p>
       <Details document={document} />
+      {name && (
+        <div className="notice">
+          The certificate will show <strong>{name.name}</strong> and nothing from this ID, except that it may end when the ID does.{" "}
+          {METHODS[name.method]}.
+        </div>
+      )}
       <label className="choice" style={{ marginTop: 18 }}>
         <input type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
         <span>These details match the ID.</span>
@@ -296,8 +415,8 @@ function ConnectWallet({ e }: { e: Enrollment }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const command =
-    invitation && ca?.offer
-      ? `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${sh(invitation.url)} \\\n  --offer ${sh(ca.offer.id)} \\\n  --root ${ca.root_fingerprint}`
+    invitation && ca && e.person
+      ? `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${sh(invitation.url)} \\\n  --offer ${sh(e.person.offer)} \\\n  --root ${ca.root_fingerprint}`
       : "";
   return (
     <div className="card">
@@ -335,18 +454,27 @@ export function PracticesPage() {
           <Simulated />
           <p>
             This is a demonstration, not a certification practice statement. Certificates from it carry this CA's own policy IDs, for simulated checks and
-            for a test LOA2. Neither is CAWG's, and neither should be relied on.
+            for a test LOA2. None is CAWG's, and none should be relied on.
           </p>
           <h3 id="documents">Documents</h3>
           <p>
             Three made-up IDs from Utopia, under the code XU, which no country has. One has expired, to show a refusal. A real CA would list here the
             governments and documents it accepts, and how it tells that one is genuine.
           </p>
+          <h3 id="professional-names">Professional names</h3>
+          <p>
+            Four made-up names, three of which are refused: one that only the applicant uses, one with a title nobody verified, and the name of a group. You
+            choose what the check of the link to you finds. A real CA would need public evidence that it didn't get from you, and then confirmation from an
+            organization that knows both names, or control of a website or account that the evidence names.
+          </p>
+          <p>
+            The certificate marks the name as a pseudonym and has your legal name nowhere. The CA keeps your legal name with the evidence.
+          </p>
           <h3>Presence</h3>
           <p>You choose what the comparison finds. A real CA would compare you, live, with the photo on the ID, by software or by a trained person.</p>
           <h3 id="records">Records</h3>
           <p>
-            For an issued certificate the CA keeps the ID's type, issuer, number, names and dates, the outcome of the checks, the exact certificate shown, and
+            For an issued certificate the CA keeps the ID's type, issuer, number, names and dates, any professional name with its evidence, the outcome of the checks, the exact certificate shown, and
             the wallet's signed approval. If you stop or a check fails, the ID's details are deleted at once. No photo is taken or kept.
           </p>
         </div>

@@ -33,6 +33,9 @@ pub mod policy {
     /// A person's name from a government photo ID, with a presence check:
     /// both simulated. For testing only.
     pub const SIMULATED_PERSON: &str = "2.25.237087004300041070492703855713898406060";
+    /// The name that the public knows a person by, whose identity was
+    /// checked in the same way: all simulated. For testing only.
+    pub const SIMULATED_PROFESSIONAL_NAME: &str = "2.25.324397068504050875702893147184201921135";
 
     /// A person's DID, which lists the key.
     pub const DID: &str = "2.25.145964719859212272442591061616656573491";
@@ -49,7 +52,7 @@ pub mod policy {
     pub fn level(oid: &str) -> Option<&'static str> {
         match oid {
             WEB_ENROLLMENT | EMAIL_CODE | DID => Some(TEST_LOA1),
-            SIMULATED_PERSON => Some(TEST_LOA2),
+            SIMULATED_PERSON | SIMULATED_PROFESSIONAL_NAME => Some(TEST_LOA2),
             _ => None,
         }
     }
@@ -70,6 +73,7 @@ pub mod policy {
             WEB_ENROLLMENT => "Web enrollment",
             EMAIL_CODE => "Email code",
             SIMULATED_PERSON => "Verified person (simulated test)",
+            SIMULATED_PROFESSIONAL_NAME => "Professional name (simulated test)",
             DID => "DID",
             DID_WEB => "did:web",
             TEST_LOA1 => "LOA1 (test)",
@@ -91,7 +95,8 @@ pub enum Subject<'a> {
     Did(&'a str),
     /// A service, by origin (`https://host`).
     Service(&'a str),
-    /// A person, by the names in their identity document.
+    /// A person, by the names in their identity document or a professional
+    /// name.
     Person(&'a [Attribute]),
 }
 
@@ -483,6 +488,7 @@ fn attribute_oid(kind: &str) -> Result<[u64; 4]> {
         "commonName" => [2, 5, 4, 3],
         "surname" => [2, 5, 4, 4],
         "givenName" => [2, 5, 4, 42],
+        "pseudonym" => [2, 5, 4, 65],
         _ => bail!("the subject can't have a {kind}"),
     })
 }
