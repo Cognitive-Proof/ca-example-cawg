@@ -1050,6 +1050,12 @@ impl Conn {
             {
                 Some(email) if valid_email(&email) => format!("mailto:{email}"),
                 None if valid_did(&identifier) => identifier,
+                None if other_method(&identifier) => {
+                    return refuse(
+                        problem::DID_UNAVAILABLE,
+                        "this CA resolves only did:key and did:web",
+                    )
+                }
                 _ => {
                     return refuse(
                         problem::UNSUPPORTED_PROFILE,
@@ -1595,6 +1601,14 @@ pub fn valid_did(did: &str) -> bool {
         || (did.starts_with("did:web:") && web::did_json_url(did).is_some());
     let plain = |c: char| c.is_ascii_alphanumeric() || ".-_:%".contains(c);
     known && did.len() <= 64 && did.chars().all(plain)
+}
+
+/// A DID of a method that this CA doesn't resolve.
+fn other_method(identifier: &str) -> bool {
+    let method = identifier
+        .strip_prefix("did:")
+        .and_then(|d| d.split_once(':'));
+    method.is_some_and(|(method, _)| !method.is_empty() && method != "key" && method != "web")
 }
 
 fn six_digits() -> String {

@@ -119,8 +119,8 @@ cargo run --bin enroll-wallet -- enroll --invitation '<url>' --agent did:web:ser
 ```
 
 A person can have a DID in the certificate instead of an email. `--did key` uses the key itself, as a `did:key`. A `did:web` must list the key under
-`assertionMethod`, and at most 64 characters fit. This is ahead of the protocol draft, which allows a person's DID only with an offer and has no `did` method.
-Sign-off identifies people by email so far, so it doesn't accept these certificates yet.
+`assertionMethod`, and at most 64 characters fit. This is the protocol's `did` method. A `did:key` certificate can't be renewed, since a new key is
+another DID: enroll again. To accept these certificates, Sign-off needs did-com-o-tron's support for people known by a DID.
 
 ```bash
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --did key

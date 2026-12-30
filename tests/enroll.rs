@@ -1494,7 +1494,7 @@ async fn a_did_that_does_not_list_the_key_is_refused() {
         (other.public().did_key(), problem::DID_MISMATCH),
         (persons_did(&[&other]).await, problem::DID_MISMATCH),
         ("did:web:127.0.0.1%3A1".into(), problem::DID_UNAVAILABLE),
-        ("did:example:pat".into(), problem::UNSUPPORTED_PROFILE),
+        ("did:example:pat".into(), problem::DID_UNAVAILABLE),
         (long, problem::UNSUPPORTED_PROFILE),
     ];
     for (did, code) in cases {
@@ -1539,6 +1539,28 @@ async fn a_did_certificate_is_renewed_only_for_a_key_the_did_lists() {
             let code = problem_code(&renewed.unwrap_err());
             assert_eq!(code, problem::DID_MISMATCH);
         }
+    }
+}
+
+/// A new key is another did:key, so another identity.
+#[tokio::test]
+async fn a_did_key_certificate_is_not_renewed() {
+    let ca = Arc::new(Ca::start().await);
+    let (old, new) = (new_key(), new_key());
+    let (first, second) = (old.public().did_key(), new.public().did_key());
+    let url = ca.public_invitation().await;
+    let issued = wallet::enroll(did_request(&url, &first, &old), &mut prompt(&ca)).await;
+    let serial = issued.unwrap().serial;
+    for did in [&first, &second] {
+        let url = ca.public_invitation().await;
+        let mut request = did_request(&url, did, &new);
+        request.renews = Some((&serial, &old));
+        let refused = wallet::enroll(request, &mut prompt(&ca)).await;
+        let expected = match did == &first {
+            true => problem::DID_MISMATCH,
+            false => problem::RENEWAL_REFUSED,
+        };
+        assert_eq!(problem_code(&refused.unwrap_err()), expected);
     }
 }
 

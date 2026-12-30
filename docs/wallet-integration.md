@@ -148,7 +148,7 @@ certified (§6). For a renewal it also needs a `prior-proof` by the old certific
 - **did-web:** the CA fetches `https://<host>/.well-known/did.json` (http for localhost), and
   the key must be in its `assertionMethod`.
 - **did:** the same for a person's `did:web`. A `did:key` must be the key being certified. The CA
-  checks again at each renewal. This method is ahead of the protocol draft.
+  checks again at each renewal. A certificate that names a `did:key` can't be renewed, since a new key is another DID.
 
 **status** (web enrollment only). Body: `{ "state": "pending", "fingerprint": "30ED 67B6 …" }`. The
 web page shows the same fingerprint. **Show the fingerprint of the key you hold**, and tell the person
