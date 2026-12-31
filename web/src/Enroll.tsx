@@ -1,20 +1,27 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, date, sh, useOutbox, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
+import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
 const STEPS = ["Email", "Verify", "Connect wallet", "Confirm key", "Certificate"];
-const STEP_INDEX: Record<Enrollment["step"], number> = { verify: 1, connect: 2, confirm: 3, issuing: 3, issued: 5 };
+const STEP_INDEX: Partial<Record<Enrollment["step"], number>> = { verify: 1, connect: 2, confirm: 3, issuing: 3, issued: 5 };
 
 /** /enroll: start a web enrollment. */
 export function EnrollStart() {
   const [email, setEmail] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ca, setCa] = useState<CaInfo | null>(null);
+  const [accepted, setAccepted] = useState(false);
+  useEffect(() => {
+    api.ca().then(setCa, (err) => setError(String(err.message)));
+  }, []);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!ca || !accepted) return;
     setBusy(true);
     try {
-      const { id } = await api.createEnrollment(email);
+      const { id } = await api.createEnrollment(email, ca.agreement.sha256);
       location.href = `/enroll/${id}`;
     } catch (err) {
       setError(String((err as Error).message));
@@ -31,6 +38,8 @@ export function EnrollStart() {
           <form onSubmit={submit}>
             <label htmlFor="email">Email</label>
             <input id="email" type="email" required autoFocus placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            <OtherWays offered={!!ca?.offers.length} />
+            <Agree ca={ca} what="My email address" checked={accepted} onChange={setAccepted} />
             <div className="actions">
               <button disabled={busy}>Continue</button>
             </div>
@@ -39,6 +48,21 @@ export function EnrollStart() {
         <Summary />
       </div>
     </FlowShell>
+  );
+}
+
+function OtherWays({ offered }: { offered: boolean }) {
+  return (
+    <p className="small muted" style={{ marginTop: 16 }}>
+      The email becomes public in everything you sign. Rather not? <a href="/did">Use a DID</a>
+      {offered && (
+        <>
+          , or <a href="/person">your name from a photo ID</a>, <a href="/person/professional-name">a stage name</a> or{" "}
+          <a href="/person/autra">your AUTRA membership</a> (all simulated)
+        </>
+      )}
+      .
+    </p>
   );
 }
 
@@ -173,7 +197,8 @@ function Connect({ e }: { e: Enrollment }) {
   );
 }
 
-function Confirm({ e, onDone }: { e: Enrollment; onDone: () => void }) {
+/** `onRefuse` is what "No" does, instead of a new invitation. */
+export function Confirm({ e, onDone, onRefuse }: { e: Enrollment; onDone: () => void; onRefuse?: () => Promise<unknown> }) {
   const [error, setError] = useState<string | null>(null);
   return (
     <div className="card">
@@ -189,9 +214,7 @@ function Confirm({ e, onDone }: { e: Enrollment; onDone: () => void }) {
         <button
           className="secondary"
           onClick={() =>
-            api
-              .enrollmentInvitation(e.id)
-              .then(onDone)
+            (onRefuse ? onRefuse() : api.enrollmentInvitation(e.id).then(onDone))
               .catch((err) => setError(String(err.message)))
           }
         >
@@ -212,7 +235,7 @@ function Confirm({ e, onDone }: { e: Enrollment; onDone: () => void }) {
   );
 }
 
-function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevoked: () => void }) {
+export function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevoked: () => void }) {
   return (
     <div className="card">
       <div className={`big-icon${cert.revoked ? "" : " ok"}`}>{cert.revoked ? "×" : "✓"}</div>
@@ -220,7 +243,9 @@ function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevo
       <p className="lead">
         {cert.revoked
           ? `Revoked on ${date(cert.revoked.at)} (${cert.revoked.reason}). It's in our revocation list.`
-          : "It was delivered over DIDComm. Your wallet can now sign CAWG identity assertions with it."}
+          : cert.subject
+            ? "It was delivered over DIDComm. It's a test certificate: the checks behind the name were simulated. Services that identify people by email don't accept it yet."
+            : "It was delivered over DIDComm. Your wallet can now sign CAWG identity assertions with it."}
       </p>
       <CertCard cert={cert} />
       <details className="pem">
@@ -241,7 +266,7 @@ function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevo
             Lost your key? Revoke
           </button>
         )}
-        <a className="button" href={`/api/certificates/${cert.serial}/chain.pem`}>
+        <a className="button" href={`/api/enrollments/${id}/chain.pem`}>
           Download chain
         </a>
       </div>
@@ -249,7 +274,7 @@ function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevo
   );
 }
 
-export function CertCard({ cert }: { cert: Certificate }) {
+function CertCard({ cert }: { cert: Certificate }) {
   return (
     <div className="cert-card">
       <div className="cert-head">
@@ -258,13 +283,13 @@ export function CertCard({ cert }: { cert: Certificate }) {
           NotSSL
         </span>
         <span className="cert-level" style={cert.revoked ? { background: "var(--red)" } : undefined}>
-          {cert.revoked ? "REVOKED" : cert.profile === "agent" ? "AGENT" : "CAWG"}
+          {cert.revoked ? "REVOKED" : cert.subject ? "TEST" : cert.profile === "agent" ? "AGENT" : "CAWG"}
         </span>
       </div>
       <div className="cert-title">{cert.profile === "agent" ? "CAWG Agent Certificate" : "CAWG Identity Certificate"}</div>
       <dl className="cert-fields">
         <dt>Subject</dt>
-        <dd>{cert.identifier}</dd>
+        <dd>{cert.subject ?? cert.identifier}</dd>
         <dt>Key</dt>
         <dd>Ed25519 · {cert.key.slice(0, 20)}…</dd>
         <dt>Serial</dt>
@@ -273,6 +298,12 @@ export function CertCard({ cert }: { cert: Certificate }) {
         <dd>
           {cert.policy_label} · {cert.policy.slice(0, 14)}…
         </dd>
+        {cert.level && (
+          <>
+            <dt>Level</dt>
+            <dd>{cert.level}</dd>
+          </>
+        )}
         <dt>Valid</dt>
         <dd>
           {date(cert.issued)} → {date(cert.not_after)}

@@ -3,7 +3,8 @@
 //!
 //! Each invitation runs one connection task: it waits for a `request` (or
 //! a `revoke`), sends a signed `challenge`, checks the signed `response` and
-//! the proofing, and issues. The certificate is saved with the message that
+//! the proofing, and issues. With an offer it sends a signed `preview` first,
+//! and issues what the wallet's `approval` signs. The certificate is saved with the message that
 //! carries it, so a wallet that missed the message gets it again.
 
 use std::{sync::Arc, time::Duration};
@@ -27,11 +28,16 @@ use crate::{
     },
     mail::Resend,
     now_secs,
+    offer::{self, AgreementRef, Offer, Planned, Preview},
+    person::{self, Evidence},
     protocol::{
-        self, problem, Method, Profile, ACK, CHALLENGE, DECLINE, ISSUE, PROBLEM_REPORT, REQUEST,
-        RESPONSE, REVOKE, STATUS,
+        self, problem, Method, Profile, ACK, APPROVAL, CHALLENGE, DECLINE, ISSUE, PREVIEW,
+        PROBLEM_REPORT, REQUEST, RESPONSE, REVOKE, STATUS,
     },
-    store::{CertRecord, Delivery, Email, Enrollment, Exchange, Revocation, State, Store},
+    store::{
+        Acceptance, Approved, CertRecord, Delivery, Email, Enrollment, Exchange, Revocation, State,
+        Store,
+    },
     x509,
 };
 
@@ -53,6 +59,11 @@ pub const CONNECTION_DELIVERIES: usize = 3;
 pub const SHORT_CODES: usize = 3;
 pub const MAILBOX_DELIVERIES: usize = 10;
 pub const MAX_CODE_ATTEMPTS: u32 = 5;
+const DAY: i64 = 24 * 60 * 60;
+/// The subscriber agreement for an email or a DID. Changing it needs a new
+/// version, here and in its text.
+pub const AGREEMENT: &[u8] = include_bytes!("subscriber-agreement.txt");
+pub const AGREEMENT_VERSION: &str = "2026-12";
 /// Renewal without new proofing is allowed up to this long after the
 /// identity was last proofed.
 pub const PROOFING_VALID: i64 = 2 * 365 * 24 * 60 * 60;
@@ -64,7 +75,11 @@ pub struct Service {
     pub origin: String,
     /// Sends email when set; otherwise email only goes to the outbox.
     pub resend: Option<Resend>,
-    http: reqwest::Client,
+    /// The offers for a verified person, if they are on.
+    pub offers: Vec<Offer>,
+    /// The did:web that signs AUTRA's membership cards.
+    pub autra: String,
+    pub(crate) http: reqwest::Client,
 }
 
 /// An invitation for the website to show.
@@ -113,6 +128,8 @@ impl Service {
         store: Store,
         origin: &str,
         resend: Option<Resend>,
+        offers: Vec<Offer>,
+        autra: &str,
     ) -> Arc<Self> {
         let http = web::client();
         Arc::new(Self {
@@ -121,6 +138,8 @@ impl Service {
             store,
             origin: origin.trim_end_matches('/').to_string(),
             resend,
+            offers,
+            autra: autra.into(),
             http,
         })
     }
@@ -150,46 +169,42 @@ impl Service {
     }
 
     /// The `serviceEndpoint` of the CA's `CawgCertificateAuthority` service.
-    pub fn ca_service(roots: &[String], origin: &str) -> Value {
-        json!({
+    pub fn ca_service(roots: &[String], origin: &str, offers: &[Offer]) -> Value {
+        let mut service = json!({
             "roots": roots,
             "profiles": ["participant", "agent"],
-            "proofing": ["enrollment", "email-code", "did-web"],
+            "proofing": ["enrollment", "email-code", "did", "did-web"],
             "protocol": protocol::PIURI,
             "crl": format!("{}/crl", origin.trim_end_matches('/')),
             "policies": {
                 policy::WEB_ENROLLMENT: "enrollment",
                 policy::EMAIL_CODE: "email-code",
+                policy::DID: "did",
                 policy::DID_WEB: "did-web",
             }
-        })
+        });
+        if !offers.is_empty() {
+            service["offers"] = offers.iter().map(|o| json!(o.reference.id)).collect();
+        }
+        for offer in offers {
+            // The first is the offer's own, as opposed to its level
+            service["policies"][&offer.manifest.certificate.policies[0]] = json!("enrollment");
+        }
+        service
     }
 
     // ---- Web enrollment ----
 
     /// Starts a web enrollment for `email` and mails it a code.
-    pub async fn create_enrollment(&self, email: &str) -> Result<String> {
+    pub async fn create_enrollment(&self, email: &str, agreement: &str) -> Result<String> {
+        let accepted = accept(agreement)?;
         let email = email.trim().to_lowercase();
         if !valid_email(&email) {
             bail!("enter a valid email address");
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let enrollment = Enrollment {
-            id: id.clone(),
-            email,
-            created: now_secs(),
-            code_hash: None,
-            code_expires: 0,
-            code_attempts: 0,
-            verified: false,
-            invitation_id: None,
-            invitation_expires: 0,
-            pending_key: None,
-            fingerprint: None,
-            confirmed: false,
-            serial: None,
-            error: None,
-        };
+        let mut enrollment = Enrollment::new(id.clone(), email);
+        enrollment.agreement = Some(accepted);
         self.store
             .write(|s| s.enrollments.insert(id.clone(), enrollment))?;
         self.send_web_code(&id).await?;
@@ -208,8 +223,8 @@ impl Service {
                 .enrollments
                 .get_mut(id)
                 .ok_or_else(|| anyhow!("no such enrollment"))?;
-            if e.verified {
-                bail!("this email is already verified");
+            if e.verified || e.person.is_some() {
+                bail!("there is no email to verify");
             }
             e.code_hash = Some(sha256(&code));
             e.code_expires = now_secs() + EMAIL_CODE_TTL;
@@ -256,19 +271,20 @@ impl Service {
         let e = self
             .enrollment(id)
             .ok_or_else(|| anyhow!("no such enrollment"))?;
-        if !e.verified {
-            bail!("verify your email first");
-        }
         if e.serial.is_some() {
             bail!("a certificate was already issued for this enrollment");
         }
+        let goal = match &e.person {
+            None if !e.verified => bail!("verify your email first"),
+            None => "Get a NotSSL CAWG certificate for your verified email",
+            Some(p) if p.usable(now_secs()).is_none() => {
+                bail!("the checks are missing, too old or already used; start again")
+            }
+            Some(_) => "Get a NotSSL CAWG test certificate with your name",
+        };
         let pending = self
             .agent
-            .invite(
-                "Get a NotSSL CAWG certificate for your verified email",
-                now_secs() + INVITATION_TTL,
-                Some(id.to_string()),
-            )
+            .invite(goal, now_secs() + INVITATION_TTL, Some(id.to_string()))
             .await?;
         let view = InvitationView {
             url: pending.invitation.url.clone(),
@@ -308,8 +324,13 @@ impl Service {
         })?
     }
 
-    /// A public invitation, for any wallet.
-    pub async fn invite_public(self: &Arc<Self>) -> Result<InvitationView> {
+    /// A public invitation, for any wallet. A person's certificate also needs
+    /// `agreement`, the digest of the subscriber agreement they accepted.
+    pub async fn invite_public(
+        self: &Arc<Self>,
+        agreement: Option<&str>,
+    ) -> Result<InvitationView> {
+        let accepted = agreement.map(accept).transpose()?;
         let pending = self
             .agent
             .invite(
@@ -323,6 +344,15 @@ impl Service {
             id: pending.invitation.id.clone(),
             expires: pending.expires,
         };
+        if let Some(accepted) = accepted {
+            let now = now_secs();
+            self.store.write(|s| {
+                // As long as an exchange can last after its invitation
+                s.acceptances
+                    .retain(|_, a| a.at > now - INVITATION_TTL - protocol::LONGEST as i64);
+                s.acceptances.insert(view.id.clone(), accepted);
+            })?;
+        }
         self.spawn(pending);
         Ok(view)
     }
@@ -359,6 +389,27 @@ impl Service {
         Ok(())
     }
 
+    /// A person's DID lists `key`, now: the result is never used again.
+    async fn check_did(&self, did: &str, key: &PublicKey) -> Result<(), Stop> {
+        if did.starts_with("did:key:") {
+            if did != key.did_key() {
+                return refuse(problem::DID_MISMATCH, "a did:key must be the key itself");
+            }
+            return Ok(());
+        }
+        let document = match web::document(&self.http, did).await {
+            Ok(document) => document,
+            Err(e) => return refuse(problem::DID_UNAVAILABLE, format!("{e:#}")),
+        };
+        if !web::assertion_keys(&document).iter().any(|(_, k)| k == key) {
+            return refuse(
+                problem::DID_MISMATCH,
+                format!("{did}'s assertionMethod doesn't list this key"),
+            );
+        }
+        Ok(())
+    }
+
     // ---- Codes for wallets ----
 
     /// Counts a code about to be mailed to `mailbox` for the wallet of
@@ -376,16 +427,34 @@ impl Service {
     /// enrollment in the middle of one needs a new invitation. Call it once,
     /// before serving.
     pub async fn resume(self: &Arc<Self>) -> Result<()> {
-        let interrupted = |e: &Enrollment| e.serial.is_none() && e.fingerprint.is_some();
+        // Nobody waits for a wallet with a card any more
+        let waits = |e: &Enrollment| {
+            e.person
+                .as_ref()
+                .is_some_and(|p| p.card_invitation.is_some())
+        };
+        if self.store.read(|s| s.enrollments.values().any(waits)) {
+            self.store.write(|s| {
+                for e in s.enrollments.values_mut().filter(|e| waits(e)) {
+                    e.error = Some("the CA restarted before your wallet showed the card".into());
+                    if let Some(p) = &mut e.person {
+                        p.card_invitation = None;
+                    }
+                }
+            })?;
+        }
+        let interrupted = |e: &Enrollment| {
+            let asked = e.person.as_ref().is_some_and(|p| p.requested && !p.failed);
+            e.serial.is_none() && (e.fingerprint.is_some() || asked)
+        };
         if self.store.read(|s| s.enrollments.values().any(interrupted)) {
             self.store.write(|s| {
                 for e in s.enrollments.values_mut().filter(|e| interrupted(e)) {
-                    e.pending_key = None;
-                    e.fingerprint = None;
-                    e.confirmed = false;
-                    e.error.get_or_insert_with(|| {
-                        "the CA restarted before the certificate was issued".into()
-                    });
+                    let why = e.error.take();
+                    e.stop(
+                        why.as_deref()
+                            .unwrap_or("the CA restarted before the certificate was issued"),
+                    );
                 }
             })?;
         }
@@ -438,10 +507,7 @@ impl Service {
                     if let Some(e) = e.filter(|e| {
                         e.serial.is_none() && e.invitation_id.as_ref() == Some(&conn.invitation_id)
                     }) {
-                        e.error = Some(comment.clone());
-                        e.pending_key = None;
-                        e.fingerprint = None;
-                        e.confirmed = false;
+                        e.stop(&comment);
                     }
                 });
             }
@@ -477,6 +543,22 @@ struct Request {
     key: PublicKey,
     method: Method,
     renews: Option<CertRecord>,
+    /// The offer it asks for, and what the checks for it found.
+    offer: Option<Checked>,
+    /// For a person without an offer.
+    agreement: Option<Acceptance>,
+}
+
+struct Checked {
+    offer: Offer,
+    evidence: Evidence,
+}
+
+/// The certificate the person approved, and how.
+struct Approval {
+    preview: Value,
+    planned: Planned,
+    message: Message,
 }
 
 impl Conn {
@@ -556,6 +638,12 @@ impl Conn {
             "method": req.method.as_str(),
             "alg": [req.key.alg()],
         });
+        if let Some(Checked { offer, .. }) = &req.offer {
+            body["offer"] = json!(offer.reference);
+            if let Some(document) = &offer.document {
+                body["page"] = json!([document]);
+            }
+        }
         let mut code_hash = None;
         if req.method == Method::EmailCode {
             let email = req.identifier.trim_start_matches("mailto:");
@@ -589,7 +677,7 @@ impl Conn {
             _ => &["nonce"],
         };
         let mut attempts = 0;
-        let response = loop {
+        let mut answered = loop {
             let inbound = self.next(deadline).await?;
             let msg = &inbound.message;
             if msg.type_ == REQUEST && req.method == Method::EmailCode {
@@ -659,9 +747,27 @@ impl Conn {
                     };
                     self.await_confirmation(id, &req, msg).await?;
                 }
+                Method::Did => self.svc.check_did(&req.identifier, &req.key).await?,
+                // The DID has to list the new key too
+                Method::Renewal
+                    if req.profile == Profile::Participant
+                        && req.identifier.starts_with("did:") =>
+                {
+                    self.svc.check_did(&req.identifier, &req.key).await?
+                }
                 Method::Renewal => {}
             }
             break inbound.message;
+        };
+
+        // Preview, and approval.
+        let approval = match &req.offer {
+            Some(checked) => {
+                let approval = self.approve(&req, checked, &from, &answered).await?;
+                answered = approval.message.clone();
+                Some(approval)
+            }
+            None => None,
         };
 
         // Issue.
@@ -669,9 +775,10 @@ impl Conn {
         if now >= self.deadline() {
             return refuse(problem::EXPIRED, "the enrollment has expired");
         }
-        let (policy_oid, proofed_at) = match &req.renews {
-            Some(old) => (old.policy.clone(), old.proofed_at),
-            None => (
+        let (policy_oid, proofed_at) = match (&req.renews, &approval) {
+            (Some(old), _) => (old.policy.clone(), old.proofed_at),
+            (None, Some(approval)) => (approval.planned.policies[0].clone(), now),
+            (None, None) => (
                 policy::for_method(req.method)
                     .expect("a proofing method")
                     .to_string(),
@@ -687,16 +794,34 @@ impl Conn {
         }
         let origin;
         let subject = match req.profile {
+            _ if approval.is_some() => {
+                Subject::Person(approval.as_ref().map_or(&[], |a| &a.planned.subject))
+            }
+            Profile::Participant if req.identifier.starts_with("did:") => {
+                Subject::Did(&req.identifier)
+            }
             Profile::Participant => Subject::Email(req.identifier.trim_start_matches("mailto:")),
             Profile::Agent => {
                 origin = web::origin_of(&req.identifier).ok_or_else(|| anyhow!("bad did:web"))?;
                 Subject::Service(&origin)
             }
         };
+        let validity = match &approval {
+            // Exactly what was approved
+            Some(approval) => approval.planned.validity()?,
+            None => self.svc.ca.validity(Some(cap)),
+        };
+        let policies = match &approval {
+            Some(approval) => approval.planned.policies.clone(),
+            None => {
+                let level = policy::level(&policy_oid).map(str::to_string);
+                std::iter::once(policy_oid.clone()).chain(level).collect()
+            }
+        };
         let issued = self
             .svc
             .ca
-            .issue(&req.key, subject, &policy_oid, Some(cap))
+            .issue_valid(&req.key, subject, &policies, validity)
             .context("issue")?;
         let enrollment = match binding {
             Binding::Enrollment(id) => Some(id.clone()),
@@ -717,11 +842,18 @@ impl Conn {
             acked: false,
             renews: req.renews.as_ref().map(|o| o.serial.clone()),
             revoked: None,
+            approved: approval.zip(req.offer).map(|(approval, checked)| Approved {
+                offer: checked.offer.reference,
+                evidence: checked.evidence,
+                preview: approval.preview,
+                approval: approval.message,
+            }),
+            agreement: req.agreement,
         };
         let issue = self
             .message(
                 ISSUE,
-                json!({ "serial": issued.serial, "not_after": rfc3339(issued.not_after), "assurance": policy_oid }),
+                json!({ "serial": issued.serial, "not_after": rfc3339(issued.not_after), "assurance": policies.last() }),
             )
             .attach(
                 Attachment::base64("chain", issued.chain_pem.as_bytes())
@@ -729,7 +861,7 @@ impl Conn {
             );
         let issue = self.address(issue).await?;
         let exchange = self
-            .exchange(&response, &issue, Some(issued.serial.clone()))
+            .exchange(&answered, &issue, Some(issued.serial.clone()))
             .await?;
         self.svc.store.write(|s| {
             // Another connection may have got there first
@@ -741,22 +873,23 @@ impl Conn {
                     );
                 }
             }
-            if key_reused(s, &req.key_did, &req.identifier) {
-                return refuse(
-                    problem::KEY_REUSED,
-                    "this key is certified for another identity",
-                );
+            if key_used(s, &req.key_did) {
+                return refuse(problem::KEY_REUSED, KEY_USED);
             }
             if let Some(id) = &enrollment {
                 match s.enrollments.get_mut(id) {
-                    Some(e) if e.serial.is_none() => {
+                    Some(e)
+                        if e.serial.is_none()
+                            && e.invitation_id.as_ref() == Some(&self.invitation_id)
+                            && e.person.as_ref().is_none_or(|p| !p.failed) =>
+                    {
                         e.serial = Some(issued.serial.clone());
                         e.error = None;
                     }
                     _ => {
                         return refuse(
                             problem::ENROLLMENT_NOT_FOUND,
-                            "this enrollment already has its certificate",
+                            "this enrollment has its certificate already, or was stopped",
                         )
                     }
                 }
@@ -769,6 +902,80 @@ impl Conn {
         self.svc.agent.settle(&self.invitation_id);
         self.send(issue).await;
         Ok(exchange)
+    }
+
+    /// Shows the wallet the exact certificate and the agreement, and waits
+    /// for the person to approve them.
+    async fn approve(
+        &mut self,
+        req: &Request,
+        checked: &Checked,
+        from: &str,
+        response: &Message,
+    ) -> Result<Approval, Stop> {
+        let (offer, evidence) = (&checked.offer, &checked.evidence);
+        let document = &evidence.document;
+        let now = now_secs();
+        let names = match person::names(document, evidence.name.as_ref(), evidence.card.as_ref()) {
+            Ok(names) => names,
+            Err(e) => return refuse(problem::PROOFING_FAILED, format!("{e:#}")),
+        };
+        let longest = now + offer.manifest.certificate.max_days * DAY;
+        let card = evidence.card.as_ref().map_or(longest, |c| c.expires);
+        let ends = offer::day(&document.expiry_date)?.min(card).min(longest);
+        if ends < now + DAY {
+            return refuse(
+                problem::PROOFING_FAILED,
+                "the document or the card expires too soon for a certificate",
+            );
+        }
+        let (not_before, not_after) = self.svc.ca.validity(Some(ends));
+        let planned = Planned::new(offer, &names, not_before, not_after);
+        let nonce = B64URL.encode(rand::random::<[u8; 32]>());
+        let preview = json!(Preview {
+            nonce: nonce.clone(),
+            offer: offer.reference.clone(),
+            certificate: planned.clone(),
+            agreement: AgreementRef {
+                version: offer.manifest.agreement.version.clone(),
+                sha256: offer.manifest.agreement.sha256.clone(),
+            },
+        });
+        let digest = offer::preview_digest(&preview)?;
+        let deadline = (now + DAY).min(self.deadline());
+        let message = self
+            .message(PREVIEW, preview.clone())
+            .expires_time(deadline.max(0) as u64)
+            .attach(
+                Attachment::base64("agreement", person::agreement(offer))
+                    .media_type(protocol::AGREEMENT_MEDIA_TYPE),
+            );
+        let mut message = self.address(message).await?;
+        self.svc.agent.sign(&mut message)?;
+        self.answer(response, message).await;
+
+        let message = self.next(deadline).await?.message;
+        if message.type_ != APPROVAL || message.thid.as_deref() != Some(&req.thid) {
+            return refuse(
+                problem::UNEXPECTED,
+                format!("expected an approval in this thread, got {}", message.type_),
+            );
+        }
+        protocol::check_shape(&message, &["nonce", "preview_sha256"], &[PROOF])?;
+        check_proof(&message, from, PROOF, &[PROOF], &req.key_did)?;
+        if message.body["nonce"] != nonce.as_str()
+            || message.body["preview_sha256"] != digest.as_str()
+        {
+            return refuse(
+                problem::PREVIEW_MISMATCH,
+                "that approves another certificate than the one previewed",
+            );
+        }
+        Ok(Approval {
+            preview,
+            planned,
+            message,
+        })
     }
 
     /// After the effect: takes the wallet's `ack` of its certificate, or its
@@ -842,7 +1049,14 @@ impl Conn {
         )?;
         protocol::check_shape(
             msg,
-            &["profile", "identifier", "key", "proofing", "renews"],
+            &[
+                "profile",
+                "identifier",
+                "key",
+                "proofing",
+                "renews",
+                "offer",
+            ],
             &["csr"],
         )?;
         let Ok(profile) = serde_json::from_value::<Profile>(body["profile"].clone()) else {
@@ -877,14 +1091,24 @@ impl Conn {
             Ok(_) => return refuse(problem::KEY_BINDING, "the CSR's key isn't body.key"),
             Err(e) => return refuse(problem::INVALID_CSR, format!("{e:#}")),
         }
+        if !body["offer"].is_null() {
+            return self.check_offer(msg, binding, profile, identifier, key_did, key);
+        }
         let identifier = match profile {
             Profile::Participant => match identifier.strip_prefix("mailto:").map(str::to_lowercase)
             {
                 Some(email) if valid_email(&email) => format!("mailto:{email}"),
+                None if valid_did(&identifier) => identifier,
+                None if other_method(&identifier) => {
+                    return refuse(
+                        problem::DID_UNAVAILABLE,
+                        "this CA resolves only did:key and did:web",
+                    )
+                }
                 _ => {
                     return refuse(
                         problem::UNSUPPORTED_PROFILE,
-                        "a participant's identifier is mailto:<email>",
+                        "a participant's identifier is mailto:<email>, or a did:key or did:web of at most 64 characters",
                     )
                 }
             },
@@ -906,6 +1130,7 @@ impl Conn {
             Binding::Enrollment(id) => {
                 let ok = self.svc.enrollment(id).is_some_and(|e| {
                     e.verified
+                        && e.person.is_none()
                         && e.serial.is_none()
                         && e.invitation_id.as_deref() == Some(&self.invitation_id)
                         && msg.pthid.as_deref() == Some(&self.invitation_id)
@@ -926,6 +1151,7 @@ impl Conn {
                     match self.svc.store.read(|s| s.certificates.get(serial).cloned()) {
                         Some(old)
                             if self.svc.store.read(|s| renewable(s, serial, now))
+                                && old.approved.is_none()
                                 && old.profile == profile
                                 && old.identifier == identifier =>
                         {
@@ -944,14 +1170,25 @@ impl Conn {
                     Profile::Agent => {
                         return refuse(problem::PROOFING_FAILED, "an agent is proofed by did-web")
                     }
+                    Profile::Participant if identifier.starts_with("did:") => {
+                        if !offered(Method::Did) {
+                            return refuse(
+                                problem::PROOFING_FAILED,
+                                "a DID is proofed by the did method",
+                            );
+                        }
+                        (Method::Did, None)
+                    }
                     Profile::Participant if offered(Method::EmailCode) => (Method::EmailCode, None),
-                    Profile::Participant if offered(Method::Enrollment) => return refuse(
-                        problem::ENROLLMENT_NOT_FOUND,
-                        format!(
+                    Profile::Participant if offered(Method::Enrollment) => {
+                        return refuse(
+                            problem::ENROLLMENT_NOT_FOUND,
+                            format!(
                             "start a web enrollment at {}/enroll and use the invitation it shows",
                             self.svc.origin
                         ),
-                    ),
+                        )
+                    }
                     Profile::Participant => {
                         return refuse(
                             problem::PROOFING_FAILED,
@@ -962,14 +1199,28 @@ impl Conn {
             },
         };
 
-        if self
-            .svc
-            .store
-            .read(|s| key_reused(s, &key_did, &identifier))
-        {
+        if self.svc.store.read(|s| key_used(s, &key_did)) {
+            return refuse(problem::KEY_REUSED, KEY_USED);
+        }
+        // A person accepted the agreement on the website, or for the
+        // certificate they renew if it hasn't changed since. The policy has
+        // no agreement for services.
+        let agreement = match binding {
+            Binding::Enrollment(id) => self.svc.enrollment(id).and_then(|e| e.agreement),
+            Binding::Public => self
+                .svc
+                .store
+                .read(|s| s.acceptances.get(&self.invitation_id).cloned()),
+        };
+        let earlier = renews.as_ref().and_then(|old| old.agreement.clone());
+        let agreement = agreement.or(earlier.filter(is_current));
+        if profile == Profile::Participant && agreement.is_none() {
             return refuse(
-                problem::KEY_REUSED,
-                "this key is certified for another identity",
+                problem::PROOFING_FAILED,
+                format!(
+                    "accept the subscriber agreement at {}/wallet and use the invitation it shows then",
+                    self.svc.origin
+                ),
             );
         }
         Ok(Request {
@@ -980,6 +1231,99 @@ impl Conn {
             key,
             method,
             renews,
+            offer: None,
+            agreement,
+        })
+    }
+
+    /// Checks the rest of a `request` for an offer. It takes the checks made
+    /// on the page: they count for this request only.
+    fn check_offer(
+        &self,
+        msg: &Message,
+        binding: &Binding,
+        profile: Profile,
+        identifier: String,
+        key_did: String,
+        key: PublicKey,
+    ) -> Result<Request, Stop> {
+        let body = &msg.body;
+        let now = now_secs();
+        let offer = self
+            .svc
+            .offer(body["offer"]["id"].as_str().unwrap_or_default());
+        let Some(offer) = offer.ok().filter(|o| o.is_open(now)) else {
+            return refuse(problem::UNSUPPORTED_OFFER, "this CA has no such offer");
+        };
+        if body["offer"] != json!(offer.reference) {
+            return refuse(problem::OFFER_CHANGED, "that isn't the current offer");
+        }
+        if !body["renews"].is_null() {
+            return refuse(
+                problem::RENEWAL_REFUSED,
+                "this certificate isn't renewed; start on the website again",
+            );
+        }
+        if profile != Profile::Participant || identifier != key_did {
+            return refuse(
+                problem::UNSUPPORTED_PROFILE,
+                "with this offer, the profile is participant and the identifier is the key",
+            );
+        }
+        let mut proofing = body["proofing"].as_array().into_iter().flatten();
+        if !proofing.any(|m| m == Method::Enrollment.as_str()) {
+            return refuse(
+                problem::PROOFING_FAILED,
+                "this offer needs the enrollment method",
+            );
+        }
+        if self.svc.store.read(|s| key_used(s, &key_did)) {
+            return refuse(problem::KEY_REUSED, KEY_USED);
+        }
+        let missing = || {
+            refuse(
+                problem::ENROLLMENT_NOT_FOUND,
+                format!(
+                    "start at {} and use the invitation it shows",
+                    person::page(&self.svc.origin, offer)
+                ),
+            )
+        };
+        let Binding::Enrollment(id) = binding else {
+            return missing();
+        };
+        let checked = self.svc.store.write(|s| {
+            let e = s.enrollments.get_mut(id)?;
+            let ours = e.serial.is_none()
+                && e.invitation_id.as_ref() == Some(&self.invitation_id)
+                && now <= e.invitation_expires;
+            let p = e.person.as_mut().filter(|_| ours)?;
+            let evidence = p.usable(now)?;
+            p.requested = true;
+            Some((p.offer.clone(), evidence))
+        })?;
+        let Some((shown, evidence)) = checked else {
+            return missing();
+        };
+        if shown != offer.reference {
+            return refuse(
+                problem::OFFER_CHANGED,
+                "the offer changed since the checks; start again",
+            );
+        }
+        Ok(Request {
+            thid: msg.id.clone(),
+            profile,
+            identifier,
+            key_did,
+            key,
+            method: Method::Enrollment,
+            renews: None,
+            offer: Some(Checked {
+                offer: offer.clone(),
+                evidence,
+            }),
+            agreement: None,
         })
     }
 
@@ -1179,10 +1523,12 @@ fn renewable(s: &State, serial: &str, now: i64) -> bool {
             .any(|c| c.acked && c.renews.as_deref() == Some(serial))
 }
 
-fn key_reused(s: &State, key: &str, identifier: &str) -> bool {
-    s.certificates
-        .values()
-        .any(|c| c.key == key && c.identifier != identifier)
+const KEY_USED: &str = "this key was certified before; use a new one";
+
+/// Whether `key` was ever certified, for anyone: also in a certificate that
+/// was revoked or has ended.
+fn key_used(s: &State, key: &str) -> bool {
+    s.certificates.values().any(|c| c.key == key)
 }
 
 /// Revokes a certificate. Returns false if it was already revoked.
@@ -1319,6 +1665,41 @@ pub fn valid_email(email: &str) -> bool {
         && email.len() <= 254
 }
 
+/// Whether a person's certificate can name `did`: of a method this CA
+/// resolves, without a path, query or fragment, and short enough for a
+/// common name.
+pub fn valid_did(did: &str) -> bool {
+    let known = PublicKey::from_did_key(did).is_ok()
+        || (did.starts_with("did:web:") && web::did_json_url(did).is_some());
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".-_:%".contains(c);
+    known && did.len() <= 64 && did.chars().all(plain)
+}
+
+/// A DID of a method that this CA doesn't resolve.
+fn other_method(identifier: &str) -> bool {
+    let method = identifier
+        .strip_prefix("did:")
+        .and_then(|d| d.split_once(':'));
+    method.is_some_and(|(method, _)| !method.is_empty() && method != "key" && method != "web")
+}
+
+/// The acceptance, now, of the agreement with this digest.
+fn accept(sha256: &str) -> Result<Acceptance> {
+    let accepted = Acceptance {
+        version: AGREEMENT_VERSION.into(),
+        sha256: sha256.into(),
+        at: now_secs(),
+    };
+    if !is_current(&accepted) {
+        bail!("read and accept the current subscriber agreement first");
+    }
+    Ok(accepted)
+}
+
+fn is_current(accepted: &Acceptance) -> bool {
+    accepted.version == AGREEMENT_VERSION && accepted.sha256 == offer::digest(AGREEMENT)
+}
+
 fn six_digits() -> String {
     format!("{:06}", rand::thread_rng().gen_range(0..1_000_000))
 }
@@ -1379,6 +1760,27 @@ mod tests {
             count_delivery(&mut sent, "last", "c@d.example", 1200),
             Ok(false)
         );
+    }
+
+    #[test]
+    fn dids_are_checked() {
+        let key = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+        for good in [key, "did:web:pat.example", "did:web:pat.example:me"] {
+            assert!(valid_did(good), "{good}");
+        }
+        let long = format!("did:web:{}.example", "a".repeat(60));
+        for bad in [
+            "did:key:z6Mk",
+            "did:peer:2.Ez6LS",
+            "did:web:",
+            "did:web:pat.example/me",
+            "did:web:pat.example#key",
+            "did:web:pat.example?a=b",
+            "did:web:pat example",
+            &long,
+        ] {
+            assert!(!valid_did(bad), "{bad}");
+        }
     }
 
     #[test]

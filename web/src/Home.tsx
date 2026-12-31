@@ -181,7 +181,7 @@ function Certificates() {
           ))}
         </div>
         <p className="center-note">
-          Already enrolled? <a href="/certificates">See every certificate this CA issued →</a>
+          <a href="/certificates">See how many certificates this CA issued, and which are revoked →</a>
         </p>
       </div>
     </section>

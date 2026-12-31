@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, dateTime, date, sh, useOutbox, type CaInfo, type Invitation } from "./api";
-import { CertCard } from "./Enroll";
+import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
 /** /wallet: a public invitation for email-code enrollment, agents,
@@ -8,7 +8,8 @@ import { FlowShell, InvitationBox, usePoll } from "./Flow";
 export function WalletPage() {
   const [invitation, setInvitation] = useState<Invitation | null>(null);
   const [ca, setCa] = useState<CaInfo | null>(null);
-  const create = () => api.publicInvitation().then(setInvitation);
+  const [accepted, setAccepted] = useState(false);
+  const create = (agreement = accepted ? ca?.agreement.sha256 : undefined) => api.publicInvitation(agreement).then(setInvitation);
   useEffect(() => {
     create();
     api.ca().then(setCa);
@@ -25,9 +26,19 @@ export function WalletPage() {
             <p className="lead">
               Your wallet sends a request and NotSSL answers with a challenge. Which proofing it gets depends on what it asks for.
             </p>
+            <Agree
+              ca={ca}
+              what="My email address or DID"
+              checked={accepted}
+              onChange={(yes) => {
+                setAccepted(yes);
+                create(yes ? ca?.agreement.sha256 : undefined);
+              }}
+            />
+            <p className="small muted" style={{ margin: "12px 0 18px" }}>Accept it to get a certificate for a person. A service's agent or a revocation doesn't need it.</p>
             {invitation && <InvitationBox invitation={invitation} command={command} />}
             <div className="actions">
-              <button className="secondary" onClick={create}>
+              <button className="secondary" onClick={() => create()}>
                 New invitation
               </button>
             </div>
@@ -110,27 +121,25 @@ function CaCard({ ca }: { ca: CaInfo | null }) {
   );
 }
 
-/** /certificates: everything this CA issued. */
+/** /certificates: everything this CA issued, but not to whom. */
 export function CertificatesPage() {
   const { data: certs } = usePoll(api.certificates, 4000);
   const [ca, setCa] = useState<CaInfo | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
   useEffect(() => {
     api.ca().then(setCa);
   }, []);
-  const shown = certs?.find((c) => c.serial === open);
   return (
     <FlowShell eyebrow="Transparency" title="Issued certificates">
       <div className="layout">
         <div>
           <div className="card">
             <h2>Every certificate NotSSL Example issued</h2>
-            <p className="lead">Revoked certificates are in the CRL. Select a row to see the certificate.</p>
+            <p className="lead">Revoked certificates are in the CRL. The list doesn't say whose a certificate is.</p>
             <div className="table">
               <table>
                 <thead>
                   <tr>
-                    <th>Subject</th>
+                    <th>Serial</th>
                     <th>Proofing</th>
                     <th>Issued</th>
                     <th>Expires</th>
@@ -146,11 +155,8 @@ export function CertificatesPage() {
                     </tr>
                   )}
                   {certs?.map((c) => (
-                    <tr key={c.serial} onClick={() => setOpen(c.serial)} style={{ cursor: "pointer" }}>
-                      <td>
-                        {c.identifier}
-                        <div className="mono muted">{c.serial}</div>
-                      </td>
+                    <tr key={c.serial}>
+                      <td className="mono">{c.serial}</td>
                       <td>{c.method === "renewal" ? `Renewal (${c.policy_label})` : c.policy_label}</td>
                       <td>{date(c.issued)}</td>
                       <td>{date(c.not_after)}</td>
@@ -169,20 +175,6 @@ export function CertificatesPage() {
               </table>
             </div>
           </div>
-          {shown && (
-            <div className="card">
-              <CertCard cert={shown} />
-              <details className="pem">
-                <summary>Certificate chain (PEM)</summary>
-                <pre className="agreement">{shown.chain_pem}</pre>
-              </details>
-              <div className="actions">
-                <a className="button" href={`/api/certificates/${shown.serial}/chain.pem`}>
-                  Download chain
-                </a>
-              </div>
-            </div>
-          )}
         </div>
         <CaCard ca={ca} />
       </div>

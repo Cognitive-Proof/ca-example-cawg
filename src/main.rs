@@ -4,18 +4,23 @@
 //! - `PORT` (default 4011)
 //! - `PUBLIC_ORIGIN` (default `http://localhost:$PORT`): the origin wallets
 //!   and browsers reach the CA at
-//! - `DATA_DIR` (default `./data`): state, the generated root and the CA's
-//!   DID keys
+//! - `DATA_DIR` (default `./data`): state, the generated root, the intermediate
+//!   and the CA's DID keys
 //! - `CA_CERT` and `CA_KEY`: PEM files of an existing root to issue under
 //!   (e.g. a CAWG test root) instead of the generated one
 //! - `WEB_DIST` (default `./web/dist`): the built front end
 //! - `RESEND_API_KEY`: send email through Resend. Without it, email only
 //!   goes to the outbox at /outbox
 //! - `EMAIL_FROM`: the sender for Resend, on a domain verified there
+//! - `SIMULATED_PERSON=1`: offer certificates for a verified person at
+//!   /person, with made-up documents and simulated checks (default off)
+//! - `AUTRA_DID` (default `did:web:autra.utopia-world.dev`): who signs the
+//!   membership cards for /person/autra, e.g. `did:web:localhost%3A4000`
 
 use std::{future::IntoFuture as _, path::PathBuf, sync::Arc, time::Duration};
 
 use ca_example_cawg::{
+    autra,
     enroll::Service,
     http::{build, Config},
     mail::Resend,
@@ -48,10 +53,17 @@ async fn main() -> anyhow::Result<()> {
             .map(PathBuf::from)
             .unwrap_or_else(|_| "web/dist".into()),
         resend: Resend::from_env(),
+        simulated_person: std::env::var("SIMULATED_PERSON").is_ok_and(|v| v == "1"),
+        autra: std::env::var("AUTRA_DID").unwrap_or_else(|_| autra::DID.into()),
     };
     match &config.resend {
         Some(r) => tracing::info!("email through Resend, from {}", r.from),
         None => tracing::info!("no RESEND_API_KEY: email only goes to /outbox"),
+    }
+    if config.simulated_person {
+        tracing::warn!(
+            "offering verified-person certificates after SIMULATED checks: for testing only"
+        );
     }
     let (router, service) = build(&config).await?;
     tracing::info!(

@@ -7,14 +7,20 @@
 //! - [`ca`]: the root, leaf issuance for the `participant` and `agent`
 //!   profiles, certificate policies and the CRL
 //! - [`enroll`]: the CA's side of the protocol
+//! - [`offer`]: enrollment manifests, and what follows from one
+//! - [`person`]: the offer for a verified person, with simulated checks
+//! - [`autra`]: the membership card that AUTRA's members show
 //! - [`wallet`]: the applicant's side, used by `enroll-wallet` and the tests
 //! - [`http`]: the website API, DIDComm endpoints and the React front end
 
+pub mod autra;
 pub mod ca;
 pub mod didcomm;
 pub mod enroll;
 pub mod http;
 pub mod mail;
+pub mod offer;
+pub mod person;
 pub mod protocol;
 pub mod store;
 pub mod wallet;

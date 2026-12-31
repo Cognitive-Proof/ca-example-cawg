@@ -1,0 +1,24 @@
+NotSSL Example: subscriber agreement for a professional name's test certificate
+Version 2026-12
+
+This is a demonstration. NotSSL Example is not a real certificate authority.
+The ID check, the check of the name and the presence check are simulated, with
+made-up people. The level of assurance in the certificate, LOA2, is a test
+value.
+
+By approving, you agree that:
+
+1. The name and dates in the preview are what you expect, and the name is one
+   that the public knows you by.
+2. The certificate is for testing only. You won't present it as proof of who
+   anybody is.
+3. Your legal name isn't in the certificate, but you aren't anonymous. This CA
+   keeps your legal name with the evidence, and may have to disclose it.
+4. The certificate, with the name in it, goes into every file you sign with
+   it. Files you have shared can't be changed afterwards. This CA's public
+   page, /certificates, lists the certificate, but neither name.
+5. The certificate gives you no exclusive right to the name. The CA revokes it
+   if you weren't known by the name, or the name misleads people.
+6. You keep the private key to yourself, and revoke the certificate if the
+   key is lost or somebody else may have it.
+7. The CA may revoke the certificate at any time.

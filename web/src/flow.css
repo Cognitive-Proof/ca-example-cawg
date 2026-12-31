@@ -115,6 +115,7 @@ input.code { font: 700 26px/1 ui-monospace, Menlo, monospace; letter-spacing: 0.
 form.inline { display: flex; align-items: center; gap: 4px; margin-top: 12px; }
 
 .table { overflow-x: auto; }
+.table table { min-width: 600px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; font-size: 13px; }
@@ -190,7 +191,7 @@ dialog.wallet-dialog .wallet-bar { display: flex; justify-content: space-between
 dialog.wallet-dialog iframe { flex: 1; border: 0; width: 100%; }
 
 @media (max-width: 860px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
   .summary { position: static; }
 }
 @media (max-width: 640px) {

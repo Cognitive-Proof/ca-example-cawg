@@ -29,6 +29,7 @@ futures-util = "0.3"
 # The DIDComm v2 framework, from Open Wallet Tauri
 owt-agent = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
 owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
+owt-vc = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet", tag = "v0.1.0" }
 p256 = { version = "0.13", features = ["ecdsa", "pem", "pkcs8"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rand = "0.8"
@@ -39,12 +40,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_json_canonicalizer = "0.3"
 sha2 = "0.10"
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tower-http = { version = "0.6", features = ["fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
 uuid = { version = "1", features = ["v4"] }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 x509-parser = { version = "0.18", features = ["verify"] }

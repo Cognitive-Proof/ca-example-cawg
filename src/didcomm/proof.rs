@@ -27,7 +27,7 @@ use crate::didcomm::{
 pub const PROOF: &str = "proof";
 /// Renewal: the same statement, signed by the certificate being renewed.
 pub const PRIOR_PROOF: &str = "prior-proof";
-/// The CA's, on its challenge.
+/// The CA's, on its challenge and its preview.
 pub const CA_PROOF: &str = "ca-proof";
 
 /// The statement's `type`.
@@ -88,19 +88,34 @@ pub fn verify(msg: &Message, from: &str, id: &str, required: &[&str]) -> Result<
 /// The did:web that a challenge's `ca-proof` claims to be by, to resolve
 /// before [`verify_ca`]. It is `body.ca_did`.
 pub fn claimed_ca(msg: &Message, from: &str) -> Result<String> {
-    let signed = open(msg, from, CA_PROOF, &[CA_PROOF])?;
-    let did = signed.kid.split_once('#').map_or("", |(did, _)| did);
-    if !did.starts_with("did:web:") || msg.body["ca_did"].as_str() != Some(did) {
-        bail!("the {CA_PROOF} is by {}, not a key of ca_did", signed.kid);
+    let did = msg.body["ca_did"].as_str().unwrap_or_default();
+    if !did.starts_with("did:web:") {
+        bail!("ca_did isn't a did:web");
     }
+    signed_by(msg, from, did)?;
     Ok(did.to_string())
 }
 
-/// Checks the `ca-proof` with the CA's DID document.
+/// A `ca-proof` that claims to be by `did`; the signature isn't checked.
+fn signed_by(msg: &Message, from: &str, did: &str) -> Result<Signed> {
+    let signed = open(msg, from, CA_PROOF, &[CA_PROOF])?;
+    if signed.kid.split_once('#').map(|(by, _)| by) != Some(did) {
+        bail!("the {CA_PROOF} is by {}, not a key of {did}", signed.kid);
+    }
+    Ok(signed)
+}
+
+/// Checks a challenge's `ca-proof` with the CA's DID document.
 pub fn verify_ca(msg: &Message, from: &str, document: &Value) -> Result<()> {
     let did = claimed_ca(msg, from)?;
-    let signed = open(msg, from, CA_PROOF, &[CA_PROOF])?;
-    if document["id"] != did.as_str() {
+    verify_ca_as(msg, from, &did, document)
+}
+
+/// Checks that a `ca-proof` is by `did`, with that DID's document. A preview
+/// doesn't name its CA: it must be the challenge's.
+pub fn verify_ca_as(msg: &Message, from: &str, did: &str, document: &Value) -> Result<()> {
+    let signed = signed_by(msg, from, did)?;
+    if document["id"] != did {
         bail!("that is the document of {}, not {did}", document["id"]);
     }
     let key = web::assertion_key(document, &signed.kid)
