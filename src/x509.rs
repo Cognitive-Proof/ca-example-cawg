@@ -8,7 +8,10 @@ use x509_parser::{
     certificate::X509Certificate,
     certification_request::X509CertificationRequest,
     extensions::{GeneralName, ParsedExtension},
-    oid_registry::{OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ED25519},
+    oid_registry::{
+        OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_SIG_ED25519, OID_X509_COMMON_NAME,
+        OID_X509_GIVEN_NAME, OID_X509_SURNAME,
+    },
     pem::Pem,
     prelude::FromDer,
     x509::SubjectPublicKeyInfo,
@@ -24,17 +27,27 @@ pub const EKU_EMAIL_PROTECTION: &str = "1.3.6.1.5.5.7.3.4";
 /// What the CA and the wallet check in a leaf certificate.
 #[derive(Debug, Clone)]
 pub struct LeafInfo {
-    /// Lowercase hex, no leading zero bytes stripped.
+    /// Lowercase hex without leading zeros.
     pub serial: String,
     pub key: PublicKey,
+    /// The subject's attributes in order, as `(type, value)`. The type is
+    /// `commonName`, `givenName`, `surname`, `pseudonym`, or an OID.
+    pub subject: Vec<(String, String)>,
+    pub subject_der: Vec<u8>,
     pub emails: Vec<String>,
     pub uris: Vec<String>,
+    /// The directoryName alternative names (DER).
+    pub directory_names: Vec<Vec<u8>>,
+    /// How many alternative names there are of any other type.
+    pub other_names: usize,
     pub ekus: Vec<String>,
     pub policies: Vec<String>,
     pub not_before: i64,
     pub not_after: i64,
     pub digital_signature: bool,
     pub is_ca: bool,
+    /// The OIDs of its extensions.
+    pub extensions: Vec<String>,
 }
 
 /// `b64url(SHA-256(DER))`, the root fingerprint used in `roots` and
@@ -87,32 +100,68 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
     let (_, cert) = X509Certificate::from_der(der).map_err(|e| anyhow!("certificate: {e}"))?;
     let key = public_key(cert.public_key()).context("certificate")?;
     let mut info = LeafInfo {
-        serial: hex(cert.raw_serial()),
+        serial: hex(cert.raw_serial()).trim_start_matches('0').to_string(),
         key,
+        subject: cert
+            .subject()
+            .iter_attributes()
+            .map(|a| {
+                let kind = match a.attr_type() {
+                    oid if *oid == OID_X509_COMMON_NAME => "commonName".into(),
+                    oid if *oid == OID_X509_GIVEN_NAME => "givenName".into(),
+                    oid if *oid == OID_X509_SURNAME => "surname".into(),
+                    oid => match oid.to_id_string() {
+                        // The parser has no constant for it
+                        id if id == "2.5.4.65" => "pseudonym".into(),
+                        id if id == "2.5.4.10" => "organizationName".into(),
+                        id if id == "2.5.4.97" => "organizationIdentifier".into(),
+                        id => id,
+                    },
+                };
+                let value = a.as_str().map_err(|e| anyhow!("subject: {e}"))?;
+                Ok((kind, value.to_string()))
+            })
+            .collect::<Result<_>>()?,
+        subject_der: cert.subject().as_raw().to_vec(),
         emails: vec![],
         uris: vec![],
+        directory_names: vec![],
+        other_names: 0,
         ekus: vec![],
         policies: vec![],
         not_before: cert.validity().not_before.timestamp(),
         not_after: cert.validity().not_after.timestamp(),
         digital_signature: false,
         is_ca: false,
+        extensions: vec![],
     };
     for ext in cert.extensions() {
+        info.extensions.push(ext.oid.to_id_string());
         match ext.parsed_extension() {
             ParsedExtension::SubjectAlternativeName(san) => {
                 for name in &san.general_names {
                     match name {
                         GeneralName::RFC822Name(e) => info.emails.push(e.to_string()),
                         GeneralName::URI(u) => info.uris.push(u.to_string()),
-                        _ => {}
+                        GeneralName::DirectoryName(n) => {
+                            info.directory_names.push(n.as_raw().to_vec())
+                        }
+                        _ => info.other_names += 1,
                     }
                 }
             }
             ParsedExtension::ExtendedKeyUsage(eku) => {
-                if eku.email_protection {
-                    info.ekus.push(EKU_EMAIL_PROTECTION.into());
-                }
+                let known = [
+                    (eku.any, "2.5.29.37.0"),
+                    (eku.server_auth, "1.3.6.1.5.5.7.3.1"),
+                    (eku.client_auth, "1.3.6.1.5.5.7.3.2"),
+                    (eku.code_signing, "1.3.6.1.5.5.7.3.3"),
+                    (eku.email_protection, EKU_EMAIL_PROTECTION),
+                    (eku.time_stamping, "1.3.6.1.5.5.7.3.8"),
+                    (eku.ocsp_signing, "1.3.6.1.5.5.7.3.9"),
+                ];
+                let known = known.iter().filter(|(set, _)| *set);
+                info.ekus.extend(known.map(|(_, oid)| oid.to_string()));
                 info.ekus.extend(eku.other.iter().map(|o| o.to_id_string()));
             }
             ParsedExtension::CertificatePolicies(policies) => {
@@ -127,9 +176,10 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
     Ok(info)
 }
 
-/// Checks that each certificate in `ders` (leaf first) is signed by the
-/// next and the last is self-signed, and that every certificate is within
-/// its validity period. Returns the root's fingerprint.
+/// Checks that each certificate in `ders` (leaf first) is issued by the
+/// next, which must be a CA that may, and the last is self-signed, and that
+/// every certificate is within its validity period. Returns the root's
+/// fingerprint.
 pub fn verify_chain(ders: &[Vec<u8>], now: i64) -> Result<String> {
     let certs: Vec<X509Certificate> = ders
         .iter()
@@ -143,6 +193,24 @@ pub fn verify_chain(ders: &[Vec<u8>], now: i64) -> Result<String> {
         let issuer = certs.get(n + 1).unwrap_or(cert);
         cert.verify_signature(Some(issuer.public_key()))
             .with_context(|| format!("certificate {n} is not signed by the next one"))?;
+        if cert.issuer() != issuer.subject() {
+            bail!("certificate {n} names another issuer than the next one");
+        }
+        if n > 0 {
+            let limits = cert.basic_constraints()?.map(|e| e.value);
+            let limits = limits.filter(|l| l.ca);
+            let signs = cert.key_usage()?.is_none_or(|e| e.value.key_cert_sign());
+            let (Some(limits), true) = (limits, signs) else {
+                bail!("certificate {n} is not a CA");
+            };
+            // How many CAs are between it and the leaf
+            if limits
+                .path_len_constraint
+                .is_some_and(|most| n as u64 - 1 > u64::from(most))
+            {
+                bail!("certificate {n} has too many CAs under it");
+            }
+        }
         let v = cert.validity();
         if now < v.not_before.timestamp() || now > v.not_after.timestamp() {
             bail!("certificate {n} is not valid now");

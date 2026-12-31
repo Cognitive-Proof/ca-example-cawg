@@ -14,6 +14,8 @@ export default defineConfig({
       "/.well-known": ca,
       "/ca.pem": ca,
       "/crl": ca,
+      "/root.crl": ca,
+      "/offers": ca,
     },
   },
 });

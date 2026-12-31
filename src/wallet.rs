@@ -4,23 +4,32 @@
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use owt_agent::protocols::problem_report;
-use owt_didcomm::{Attachment, Message};
+use owt_agent::protocols::{
+    problem_report, FORMAT_PEX_PRESENTATION, FORMAT_PEX_REQUEST, PRESENT_PROOF_ACK,
+    PRESENT_PROOF_PRESENTATION, PRESENT_PROOF_PROBLEM_REPORT, PRESENT_PROOF_REQUEST, TRUST_PING,
+};
+use owt_didcomm::{
+    did::{did_of, key::did_key_url},
+    Attachment, Ed25519KeyPair, Message,
+};
+use owt_vc::{pex, w3c};
 use rcgen::{CertificateParams, DistinguishedName, DnType, PublicKeyData, SignatureAlgorithm};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::{
+    autra,
     didcomm::{
         client::{WalletClient, WsSession},
-        proof::{PRIOR_PROOF, PROOF},
+        proof::{self, CA_PROOF, PRIOR_PROOF, PROOF},
         signing::{PublicKey, SubjectKey, WalletKey},
         web,
     },
+    enroll::{decode_base64, rfc3339},
     now_secs,
+    offer::{self, Offer, Planned, Preview},
     protocol::{
-        self, problem, Method, Profile, ACK, CHALLENGE, ISSUE, PROBLEM_REPORT, REQUEST, RESPONSE,
-        REVOKE, STATUS,
+        self, problem, Method, Profile, ACK, APPROVAL, CHALLENGE, DECLINE, ISSUE, PREVIEW,
+        PROBLEM_REPORT, REQUEST, RESPONSE, REVOKE, STATUS,
     },
     x509,
 };
@@ -29,7 +38,8 @@ use crate::{
 pub struct EnrollRequest<'a> {
     pub invitation_url: &'a str,
     pub profile: Profile,
-    /// `mailto:<email>` or the service's did:web.
+    /// `mailto:<email>`, the person's DID, the service's did:web, or with an offer the key's
+    /// did:key.
     pub identifier: &'a str,
     /// Ed25519, or P-256 for an agent.
     pub key: &'a dyn WalletKey,
@@ -41,16 +51,43 @@ pub struct EnrollRequest<'a> {
     /// the chain builds to (trust on first use): fine for trying the
     /// example, not for a real wallet.
     pub accepted_roots: Option<Vec<String>>,
+    /// The offer to enroll under, and `identifier` is then the key's
+    /// did:key. None for a certificate with an email or for a service.
+    pub offer: Option<&'a Offer>,
+    /// The did:webs of CAs to enroll with without asking the person.
+    pub trusted_cas: Vec<String>,
+}
+
+/// Who asks for an emailed code, and for what. The email names a CA and a
+/// key fingerprint too.
+#[derive(Debug, Clone)]
+pub struct CodeRequest {
+    /// The CA's verified domain.
+    pub ca: String,
+    /// Of the key in this wallet.
+    pub fingerprint: String,
+    pub sent_to: String,
 }
 
 /// The person's side of the steps that need them.
 #[async_trait]
 pub trait Prompt: Send {
-    /// `email-code`: the code mailed to `sent_to`. `retry` says why the
-    /// last one was refused.
-    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String>;
+    /// Whether to enroll with the CA at `domain`. The domain is verified,
+    /// but this wallet wasn't set up to trust it.
+    async fn approve_ca(&mut self, domain: &str) -> Result<bool>;
+    /// `email-code`: the code from the email. Show `request.ca` and
+    /// `request.fingerprint`, and only return a code once the person
+    /// confirmed that the email shows both: otherwise the code is for
+    /// somebody else's key. `retry` says why the last code was refused.
+    async fn code(&mut self, request: &CodeRequest, retry: Option<&str>) -> Result<String>;
     /// `enrollment`: the fingerprint to confirm on the CA's website.
     fn fingerprint(&mut self, fingerprint: &str);
+    /// With an offer: whether the person approves exactly this certificate,
+    /// with its values public in everything they sign, and accepts the
+    /// agreement. Show all of both.
+    async fn approve_certificate(&mut self, _: &Planned, _agreement: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// Progress.
     fn note(&mut self, _text: &str) {}
 }
@@ -63,6 +100,9 @@ pub struct Certificate {
     pub not_after: String,
     pub assurance: Option<String>,
     pub method: String,
+    /// The CA's did:web, which signed the challenge. Its revocation notices
+    /// are only good if this DID's keys sign them.
+    pub ca_did: String,
 }
 
 /// A refusal from the CA.
@@ -89,10 +129,64 @@ pub fn csr_der(key: &dyn WalletKey, common_name: &str) -> Result<Vec<u8>> {
     Ok(params.serialize_request(&CsrKey::new(key))?.der().to_vec())
 }
 
+/// Shows an AUTRA membership card to whoever made the invitation, as Open
+/// Wallet does: with a key made for this once, since the card names none.
+/// Returns once they accepted it.
+pub async fn present_card(invitation_url: &str, card: &Value) -> Result<()> {
+    let client = WalletClient::new();
+    let inviter = client.accept(invitation_url)?;
+    let mut ws = client.connect(&inviter).await?;
+    // Any message connects. They answer with their request.
+    let hello = ws.message(TRUST_PING, json!({ "response_requested": false }), None);
+    ws.send(hello, &[]).await?;
+    let request = ws.recv_within(REPLY_SECS).await?;
+    let asked = autra::attached(&request, FORMAT_PEX_REQUEST);
+    let asked = asked.filter(|_| request.type_ == PRESENT_PROOF_REQUEST);
+    let asked = asked.ok_or_else(|| anyhow!("expected a request for a card"))?;
+    let option = |name: &str| asked["options"][name].as_str();
+    let challenge = option("challenge").ok_or_else(|| anyhow!("the request has no challenge"))?;
+    let definition = &asked["presentation_definition"];
+    let descriptor = &definition["input_descriptors"][0]["id"];
+    let (Some(definition), Some(descriptor)) = (definition["id"].as_str(), descriptor.as_str())
+    else {
+        bail!("the request doesn't say what it is for");
+    };
+
+    let key = Ed25519KeyPair::generate();
+    let signer = did_key_url(&key.public());
+    let submission = pex::submission(definition, &[(descriptor.to_string(), 0)]);
+    let shown = w3c::presentation(vec![card.clone()], did_of(&signer), Some(submission));
+    let now = now_secs().unsigned_abs();
+    let contexts = autra::contexts();
+    let shown = w3c::sign_presentation(
+        &shown,
+        &signer,
+        &key,
+        challenge,
+        option("domain"),
+        now,
+        &contexts,
+    )?;
+    let answer = ws.message(
+        PRESENT_PROOF_PRESENTATION,
+        json!({}),
+        Some(request.thread_id()),
+    );
+    let answer = autra::attach(answer, "presentation", FORMAT_PEX_PRESENTATION, shown);
+    ws.send(answer, &[]).await?;
+    let reply = ws.recv_within(REPLY_SECS).await?;
+    match reply.type_.as_str() {
+        PRESENT_PROOF_ACK => Ok(()),
+        PRESENT_PROOF_PROBLEM_REPORT => {
+            let why = reply.body["description"]["en"].as_str();
+            bail!("{}", why.unwrap_or("the card was refused"))
+        }
+        other => bail!("unexpected {other}"),
+    }
+}
+
 /// How long the wallet waits for the CA to answer a message.
 pub const REPLY_SECS: u64 = 60;
-/// How long it waits for the person to confirm the fingerprint.
-pub const CONFIRM_SECS: u64 = 15 * 60;
 
 /// Gets a certificate. Returns it after checking the chain and sending `ack`.
 pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<Certificate> {
@@ -111,6 +205,12 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
     if let Some((serial, _)) = req.renews {
         body["renews"] = json!(serial);
     }
+    if let Some(offer) = req.offer {
+        if req.identifier != public_key.did_key() || req.renews.is_some() {
+            bail!("with an offer, the identifier is the key, and nothing is renewed");
+        }
+        body["offer"] = json!(offer.reference);
+    }
     let csr = Attachment::base64("csr", &csr_der(req.key, req.identifier)?)
         .media_type(protocol::CSR_MEDIA_TYPE);
     let request = ws.message(REQUEST, body, None).attach(csr);
@@ -120,6 +220,16 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
 
     // challenge
     let challenge = expect(&mut ws, CHALLENGE).await?;
+    let ca_did = match verify_ca(&ws, &challenge, &thid).await {
+        Ok(did) => did,
+        Err(e) => return Err(leave(&mut ws, &challenge, problem::CA_UNVERIFIED, e).await),
+    };
+    let ca = web::shown_host(&ca_did);
+    if !req.trusted_cas.contains(&ca_did) && !prompt.approve_ca(&ca).await? {
+        let decline = ws.message(DECLINE, json!({}), Some(&thid));
+        ws.send(decline, &[]).await?;
+        bail!("not enrolling with {ca}");
+    }
     let nonce = challenge.body["nonce"]
         .as_str()
         .ok_or_else(|| anyhow!("the challenge has no nonce"))?
@@ -128,21 +238,43 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
         .as_str()
         .unwrap_or_default()
         .to_string();
-    prompt.note(&format!("the CA chose proofing method {method}"));
+    let fits = match (method.as_str(), req.renews) {
+        ("renewal", Some(_)) => true,
+        (method, None) => req.proofing.iter().any(|m| m.as_str() == method),
+        _ => false,
+    };
+    if let Err(e) = check_offered(&challenge, req.offer, &ca_did, &method) {
+        return Err(leave(&mut ws, &challenge, problem::OFFER_CHANGED, e).await);
+    }
+    if !fits || challenge.body["alg"] != json!([public_key.alg()]) {
+        let e = anyhow!("the CA chose {method}, which this wallet didn't offer");
+        return Err(leave(&mut ws, &challenge, problem::UNEXPECTED, e).await);
+    }
+    prompt.note(&format!("{ca} chose proofing method {method}"));
+    let fingerprint = public_key.fingerprint();
 
     let mut proofs: Vec<(&str, &dyn WalletKey)> = vec![(PROOF, req.key)];
     if let Some((_, old)) = req.renews {
         proofs.push((PRIOR_PROOF, old));
     }
+    let mut approved: Option<Planned> = None;
     let mut retry: Option<String> = None;
     loop {
         let mut body = json!({ "nonce": nonce });
         if method == Method::EmailCode.as_str() {
-            let sent_to = challenge.body["sent_to"].as_str().unwrap_or_default();
-            body["code"] = json!(prompt.code(sent_to, retry.as_deref()).await?);
+            let request = CodeRequest {
+                ca: ca.clone(),
+                fingerprint: fingerprint.clone(),
+                sent_to: challenge.body["sent_to"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            };
+            let code = prompt.code(&request, retry.as_deref()).await?;
+            body["code"] = json!(code.replace([' ', '-'], "").to_uppercase());
         }
-        ws.send(ws.message(RESPONSE, body, Some(&thid)), &proofs)
-            .await?;
+        let response = ws.message(RESPONSE, body, Some(&thid));
+        ws.send(response, &proofs).await?;
 
         // status / problem / issue
         let mut wait = REPLY_SECS;
@@ -150,10 +282,42 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
             let msg = ws.recv_within(wait).await?;
             match msg.type_.as_str() {
                 STATUS => {
-                    wait = CONFIRM_SECS;
-                    if let Some(fp) = msg.body["fingerprint"].as_str() {
-                        prompt.fingerprint(fp);
+                    check_answer(&ws, &msg, &thid, &["state", "fingerprint"], &[])?;
+                    if msg.body["fingerprint"] != fingerprint.as_str() {
+                        let e = anyhow!("the CA is confirming another key than this wallet's");
+                        return Err(leave(&mut ws, &msg, problem::KEY_BINDING, e).await);
                     }
+                    // The person has until the exchange ends to confirm it
+                    wait = ws.deadline().saturating_sub(now_secs() as u64);
+                    prompt.fingerprint(&fingerprint);
+                }
+                PREVIEW if req.offer.is_some() => {
+                    let offer = req.offer.expect("checked just now");
+                    let checked = verify_preview(&ws, &msg, &thid, &ca_did, offer).await;
+                    let (preview, agreement) = match checked {
+                        Ok(checked) => checked,
+                        Err(e) => {
+                            return Err(leave(&mut ws, &msg, problem::PREVIEW_MISMATCH, e).await)
+                        }
+                    };
+                    let planned = preview.certificate;
+                    if !prompt.approve_certificate(&planned, &agreement).await? {
+                        let decline = ws.message(DECLINE, json!({}), Some(&thid));
+                        ws.send(decline, &[]).await?;
+                        bail!("the certificate wasn't approved");
+                    }
+                    let body = json!({
+                        "nonce": preview.nonce,
+                        "preview_sha256": offer::preview_digest(&msg.body)?,
+                    });
+                    let approval = ws.message(APPROVAL, body, Some(&thid));
+                    ws.send(approval, &[(PROOF, req.key)]).await?;
+                    approved = Some(planned);
+                    wait = REPLY_SECS;
+                }
+                ISSUE if req.offer.is_some() && approved.is_none() => {
+                    let e = anyhow!("the CA issued a certificate that nobody approved");
+                    return Err(leave(&mut ws, &msg, problem::UNEXPECTED, e).await);
                 }
                 ISSUE => break Some(msg),
                 PROBLEM_REPORT if msg.body["code"] == problem::WRONG_CODE => {
@@ -172,39 +336,126 @@ pub async fn enroll(req: EnrollRequest<'_>, prompt: &mut dyn Prompt) -> Result<C
         let Some(issue) = issue else { continue };
 
         // check, then ack
-        let chain_pem = match attachment_text(&issue, "chain") {
-            Some(pem) => pem,
-            None => bail!("the issue message has no chain"),
-        };
-        match check_chain(&chain_pem, &req, &public_key) {
-            Ok(root_fingerprint) => {
-                let serial = issue.body["serial"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                ws.send(
-                    ws.message(ACK, json!({ "serial": serial }), Some(&thid)),
-                    &[],
-                )
-                .await?;
-                return Ok(Certificate {
-                    serial,
-                    chain_pem,
-                    root_fingerprint,
-                    not_after: issue.body["not_after"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
-                    assurance: issue.body["assurance"].as_str().map(str::to_string),
-                    method,
-                });
-            }
+        let issued = check_answer(
+            &ws,
+            &issue,
+            &thid,
+            &["serial", "not_after", "assurance"],
+            &["chain"],
+        )
+        .and_then(|()| check_issued(&issue, &req, &public_key, approved.as_ref()));
+        let (chain_pem, root_fingerprint) = match issued {
+            Ok(issued) => issued,
             Err(e) => {
-                let report = problem_report(&issue, problem::CHAIN_MISMATCH, &format!("{e:#}"));
-                ws.send(ws.address(report), &[]).await?;
+                let e = leave(&mut ws, &issue, problem::CHAIN_MISMATCH, e).await;
                 return Err(e.context("the issued certificate was refused"));
             }
+        };
+        let text = |name: &str| issue.body[name].as_str().map(str::to_string);
+        let serial = text("serial").unwrap_or_default();
+        let ack = ws.message(ACK, json!({ "serial": serial }), Some(&thid));
+        ws.send(ack, &[]).await?;
+        return Ok(Certificate {
+            serial,
+            chain_pem,
+            root_fingerprint,
+            not_after: text("not_after").unwrap_or_default(),
+            assurance: text("assurance"),
+            method,
+            ca_did,
+        });
+    }
+}
+
+/// Checks who sent the challenge before anything else is done with it.
+/// Returns the CA's did:web.
+async fn verify_ca(ws: &WsSession, challenge: &Message, thid: &str) -> Result<String> {
+    let fields = &[
+        "ca_did",
+        "nonce",
+        "method",
+        "alg",
+        "sent_to",
+        "presentation",
+        "offer",
+        "page",
+    ];
+    check_answer(ws, challenge, thid, fields, &[CA_PROOF])?;
+    let from = challenge.from.as_deref().unwrap_or_default();
+    let did = proof::claimed_ca(challenge, from)?;
+    let document = web::document(&web::client(), &did).await?;
+    proof::verify_ca(challenge, from, &document)?;
+    Ok(did)
+}
+
+/// Checks that a challenge is for the offer asked for, by the offer's CA and
+/// after its check of the document, or for none.
+fn check_offered(
+    challenge: &Message,
+    offer: Option<&Offer>,
+    ca_did: &str,
+    method: &str,
+) -> Result<()> {
+    let (offered, page) = (&challenge.body["offer"], &challenge.body["page"]);
+    let Some(offer) = offer else {
+        if !offered.is_null() || !page.is_null() {
+            bail!("the CA answered with an offer that wasn't asked for");
         }
+        return Ok(());
+    };
+    if *offered != json!(offer.reference) || ca_did != offer.manifest.ca {
+        bail!("the CA answered with another offer");
+    }
+    // None when the CA makes a check of its own
+    let checked = offer.document.as_ref().map(|document| [document]);
+    if *page != json!(checked) || method != Method::Enrollment.as_str() {
+        bail!("the CA didn't make the checks that the offer asks for");
+    }
+    Ok(())
+}
+
+/// Checks a preview: by the CA of the challenge, and what the offer leads
+/// to. Returns it with the text of the agreement.
+async fn verify_preview(
+    ws: &WsSession,
+    msg: &Message,
+    thid: &str,
+    ca_did: &str,
+    offer: &Offer,
+) -> Result<(Preview, String)> {
+    let fields = &["nonce", "offer", "certificate", "agreement"];
+    check_answer(ws, msg, thid, fields, &["agreement", CA_PROOF])?;
+    let from = msg.from.as_deref().unwrap_or_default();
+    let document = web::document(&web::client(), ca_did).await?;
+    proof::verify_ca_as(msg, from, ca_did, &document)?;
+    let agreement = attachment_text(msg, "agreement")
+        .ok_or_else(|| anyhow!("the preview has no agreement that can be read"))?;
+    let preview = offer::check_preview(offer, &msg.body, agreement.as_bytes(), now_secs())?;
+    Ok((preview, agreement))
+}
+
+/// Checks a CA's message in the exchange `thid`.
+fn check_answer(
+    ws: &WsSession,
+    msg: &Message,
+    thid: &str,
+    fields: &[&str],
+    attachments: &[&str],
+) -> Result<()> {
+    if msg.thid.as_deref() != Some(thid) {
+        bail!("{} is for another exchange", msg.type_);
+    }
+    protocol::check_envelope(msg, now_secs(), Some(ws.deadline()))
+        .and_then(|()| protocol::check_shape(msg, fields, attachments))
+        .map_err(|(_, why)| anyhow!("{}: {why}", msg.type_))
+}
+
+/// Ends the exchange with a problem report about `msg`.
+async fn leave(ws: &mut WsSession, msg: &Message, code: &str, why: anyhow::Error) -> anyhow::Error {
+    let report = ws.address(problem_report(msg, code, &format!("{why:#}")));
+    match ws.send(report, &[]).await {
+        Ok(()) => why,
+        Err(e) => why.context(format!("and the CA could not be told: {e:#}")),
     }
 }
 
@@ -219,9 +470,45 @@ pub async fn revoke(
     let inviter = client.accept(invitation_url)?;
     let mut ws = client.connect(&inviter).await?;
     let msg = ws.message(REVOKE, json!({ "serial": serial, "reason": reason }), None);
+    let thid = msg.id.clone();
     ws.send(msg, &[(PROOF, key)]).await?;
-    expect(&mut ws, ACK).await?;
+    let ack = expect(&mut ws, ACK).await?;
+    check_answer(&ws, &ack, &thid, &["serial"], &[])?;
+    if ack.body["serial"] != serial {
+        bail!("the CA revoked another certificate");
+    }
     Ok(())
+}
+
+/// What `issue` says must be what its certificate says. Returns the chain
+/// and its root's fingerprint. `approved` is the certificate the person
+/// approved, with an offer.
+fn check_issued(
+    issue: &Message,
+    req: &EnrollRequest,
+    key: &PublicKey,
+    approved: Option<&Planned>,
+) -> Result<(String, String)> {
+    let chain_pem =
+        attachment_text(issue, "chain").ok_or_else(|| anyhow!("the issue message has no chain"))?;
+    let root = check_chain(&chain_pem, req, key)?;
+    let leaf = x509::leaf_info(&x509::pem_chain(&chain_pem)?[0])?;
+    if let Some(approved) = approved {
+        approved
+            .check_leaf(&leaf)
+            .context("the certificate isn't the approved one")?;
+    }
+    if issue.body["serial"] != leaf.serial.as_str() {
+        bail!("the certificate's serial is {}", leaf.serial);
+    }
+    if issue.body["not_after"] != rfc3339(leaf.not_after).as_str() {
+        bail!("the certificate ends {}", rfc3339(leaf.not_after));
+    }
+    let assurance = &issue.body["assurance"];
+    if !assurance.is_null() && !leaf.policies.iter().any(|p| assurance == p.as_str()) {
+        bail!("the certificate's policies are {:?}", leaf.policies);
+    }
+    Ok((chain_pem, root))
 }
 
 /// The issued chain must build to a trusted root, certify our key, and be
@@ -245,10 +532,18 @@ fn check_chain(chain_pem: &str, req: &EnrollRequest, key: &PublicKey) -> Result<
         bail!("the certificate lacks digitalSignature or documentSigning, or is a CA");
     }
     match req.profile {
+        // Compared with the approved preview instead
+        Profile::Participant if req.offer.is_some() => {}
         Profile::Participant => {
-            let email = req.identifier.trim_start_matches("mailto:");
-            if leaf.emails != [email] {
-                bail!("the certificate's email is {:?}, not {email}", leaf.emails);
+            // One identifier, and nothing beside it
+            let named: Vec<String> = leaf
+                .emails
+                .iter()
+                .map(|email| format!("mailto:{email}"))
+                .chain(leaf.uris.iter().cloned())
+                .collect();
+            if named != [req.identifier] || leaf.other_names > 0 {
+                bail!("the certificate is for {named:?}, not {}", req.identifier);
             }
         }
         Profile::Agent => {
@@ -286,7 +581,7 @@ fn problem_of(msg: &Message) -> Problem {
 fn attachment_text(msg: &Message, id: &str) -> Option<String> {
     let data = &msg.attachment(id)?.data;
     match data["base64"].as_str() {
-        Some(base64) => String::from_utf8(STANDARD.decode(base64).ok()?).ok(),
+        Some(base64) => String::from_utf8(decode_base64(base64)?).ok(),
         None => data["json"].as_str().map(str::to_string),
     }
 }

@@ -2,10 +2,13 @@
 //! applicant's side of CAWG Certificate Enrollment 1.0 over DIDComm v2.
 //!
 //! ```text
-//! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+//! enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
 //! enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
+//! enroll-wallet enroll --invitation <url> --did <did:web>|key [--key …]   (your DID instead of an email)
+//! enroll-wallet enroll --invitation <url> --offer <url> [--key …]   (a certificate with your name)
 //! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
 //! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+//! enroll-wallet present --invitation <url> --card <file>   (your AUTRA membership card, as JSON)
 //! enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]   (prints a did.json listing the key)
 //! ```
 //!
@@ -18,28 +21,52 @@ use std::{collections::HashMap, io::Write as _, path::PathBuf};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use ca_example_cawg::{
-    didcomm::{signing::PublicKey, web},
+    didcomm::{client::WalletClient, signing::PublicKey, web},
+    offer::{Offer, Planned},
     protocol::{Method, Profile},
-    wallet::{self, EnrollRequest, KeyType, Prompt},
+    wallet::{self, CodeRequest, EnrollRequest, KeyType, Prompt},
 };
 use serde_json::json;
 
 struct Terminal;
 
+async fn ask(question: &str) -> Result<String> {
+    print!("{question}");
+    std::io::stdout().flush()?;
+    let line = tokio::task::spawn_blocking(|| {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map(|_| line)
+    })
+    .await??;
+    Ok(line.trim().to_string())
+}
+
+async fn confirm(question: &str) -> Result<bool> {
+    let answer = ask(&format!("{question} [y/N] ")).await?.to_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
 #[async_trait]
 impl Prompt for Terminal {
-    async fn code(&mut self, sent_to: &str, retry: Option<&str>) -> Result<String> {
+    async fn approve_ca(&mut self, domain: &str) -> Result<bool> {
+        println!("  The certificate authority is {domain}.");
+        confirm("Do you want a certificate from it?").await
+    }
+
+    async fn code(&mut self, request: &CodeRequest, retry: Option<&str>) -> Result<String> {
         if let Some(why) = retry {
             println!("  ✗ {why}");
+        } else {
+            println!();
+            println!("  A code was sent to {}.", request.sent_to);
+            println!("  Certificate authority:  {}", request.ca);
+            println!("  Key fingerprint:        {}", request.fingerprint);
+            println!();
+            if !confirm("Does the email show exactly these two?").await? {
+                bail!("the code is for another key or authority: don't give it to anyone");
+            }
         }
-        print!("Enter the code NotSSL sent to {sent_to}: ");
-        std::io::stdout().flush()?;
-        let line = tokio::task::spawn_blocking(|| {
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line).map(|_| line)
-        })
-        .await??;
-        Ok(line.trim().to_string())
+        ask("Enter the code: ").await
     }
 
     fn fingerprint(&mut self, fingerprint: &str) {
@@ -49,6 +76,27 @@ impl Prompt for Terminal {
             "  Check that the enrollment page shows the same fingerprint, then confirm it there."
         );
         println!();
+    }
+
+    async fn approve_certificate(&mut self, planned: &Planned, agreement: &str) -> Result<bool> {
+        println!();
+        println!("  This is the exact certificate. ALL of it is public in every file you sign:");
+        for attribute in &planned.subject {
+            println!("    {:<12} {}", attribute.kind, attribute.value);
+        }
+        println!("    {:<12} {}", "type", planned.kind);
+        println!("    {:<12} {}", "policy", planned.policies.join(", "));
+        println!("    {:<12} {}", "usage", planned.eku.join(", "));
+        println!(
+            "    {:<12} {} to {}",
+            "valid", planned.not_before, planned.not_after
+        );
+        println!();
+        for line in agreement.lines() {
+            println!("  | {line}");
+        }
+        println!();
+        confirm("Is all of this right, and do you accept the agreement?").await
     }
 
     fn note(&mut self, text: &str) {
@@ -80,14 +128,41 @@ async fn main() -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| out.join("key.pem"));
             let key = wallet::load_or_create_key(&key_path, key_type)?;
-            let (profile, identifier, proofing) = match (get("email"), get("agent")) {
-                (Some(email), None) => (
+            let offer = match get("offer") {
+                Some(url) => Some(Offer::fetch(&url).await?),
+                None => None,
+            };
+            if let Some(offer) = &offer {
+                show_offer(offer);
+            }
+            // "key": the DID that is the key itself
+            let did = get("did").map(|did| match did.as_str() {
+                "key" => key.public().did_key(),
+                _ => did,
+            });
+            if let Some(did) = &did {
+                println!("This DID will be public in everything you sign with the certificate:");
+                println!("  {did}");
+                println!("It links those files to each other, and to its other uses.");
+                if !confirm("Do you want it in your certificate?").await? {
+                    bail!("nothing was sent");
+                }
+            }
+            let named = (get("email"), get("agent"), &offer, did);
+            let (profile, identifier, proofing) = match named {
+                (None, None, None, Some(did)) => (Profile::Participant, did, vec![Method::Did]),
+                (None, None, Some(_), None) => (
+                    Profile::Participant,
+                    key.public().did_key(),
+                    vec![Method::Enrollment],
+                ),
+                (Some(email), None, None, None) => (
                     Profile::Participant,
                     format!("mailto:{}", email.to_lowercase()),
                     vec![Method::Enrollment, Method::EmailCode],
                 ),
-                (None, Some(did)) => (Profile::Agent, did, vec![Method::DidWeb]),
-                _ => bail!("give --email (a person) or --agent (a service's did:web)"),
+                (None, Some(did), None, None) => (Profile::Agent, did, vec![Method::DidWeb]),
+                _ => bail!("give one of --email, --did or --offer (a person), or --agent (a service's did:web)"),
             };
             let old = if command == "renew" {
                 Some((
@@ -105,7 +180,9 @@ async fn main() -> Result<()> {
                 key: key.as_ref(),
                 proofing,
                 renews: old.as_ref().map(|(s, k)| (s.as_str(), k.as_ref())),
+                offer: offer.as_ref(),
                 accepted_roots: get("root").map(|r| vec![r]),
+                trusted_cas: get("ca").into_iter().collect(),
             };
             let cert = wallet::enroll(request, &mut Terminal).await?;
             std::fs::create_dir_all(&out)?;
@@ -139,6 +216,20 @@ async fn main() -> Result<()> {
             .await?;
             println!("✓ Certificate {serial} revoked");
         }
+        "present" => {
+            let card = std::fs::read(need("card")?)?;
+            let invitation = need("invitation")?;
+            let to = goal_of(&invitation)?;
+            println!("{to}");
+            println!(
+                "  The CA will see everything on the card: both your names and the photo too."
+            );
+            if !confirm("Do you want to show it?").await? {
+                bail!("nothing was sent");
+            }
+            wallet::present_card(&invitation, &serde_json::from_slice(&card)?).await?;
+            println!("✓ The card was accepted. Go on with the page.");
+        }
         "did-doc" => {
             let key = wallet::load_or_create_key(&PathBuf::from(need("key")?), key_type)?;
             let origin = need("origin")?;
@@ -164,6 +255,46 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// What an invitation says that it is for.
+fn goal_of(invitation: &str) -> Result<String> {
+    let invitation = WalletClient::new().accept(invitation)?.invitation;
+    Ok(invitation.goal.unwrap_or_else(|| "Show a card".into()))
+}
+
+fn show_offer(offer: &Offer) {
+    let m = &offer.manifest;
+    let ca = web::shown_host(&m.ca);
+    println!("Offer: {} by {ca}, version {}", m.title, m.version);
+    if m.test {
+        println!("  TEST: this isn't a real certificate authority's certificate.");
+    }
+    if offer.is_sponsor() {
+        println!(
+            "  Public:   the name the public knows you by, and the organization you belong to"
+        );
+        println!("  Private:  your legal name, your ID, your membership card, and how you were");
+        println!("            checked. You aren't anonymous: the CA knows who you are.");
+    } else if offer.is_professional() {
+        println!("  Public:   the name the public knows you by, such as a stage name");
+        println!("  Private:  your legal name, the rest of your ID, and how you were checked");
+        println!("            You aren't anonymous: the CA knows who you are. The end date can");
+        println!("            show when your ID expires.");
+    } else {
+        println!("  Public:   your given and family name, as your ID has them");
+        println!("  Private:  the ID's issuer, number and dates, and how you were checked");
+    }
+    println!("  Records:  {}", m.records.summary);
+    println!(
+        "  Lasts:    {} days, or until {} expires",
+        m.certificate.max_days,
+        if offer.is_sponsor() {
+            "your ID or membership card"
+        } else {
+            "your ID"
+        }
+    );
+}
+
 fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
     let mut flags = HashMap::new();
     let mut it = args.iter();
@@ -180,10 +311,13 @@ fn parse_flags(args: &[String]) -> Result<HashMap<String, String>> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>]
+  enroll-wallet enroll --invitation <url> --email <email> [--key wallet/key.pem] [--out wallet] [--root <fingerprint>] [--ca <did:web>]
   enroll-wallet enroll --invitation <url> --agent <did:web> [--key …] [--key-type p256]
+  enroll-wallet enroll --invitation <url> --did <did:web>|key [--key …]
+  enroll-wallet enroll --invitation <url> --offer <url> [--key …]
   enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
   enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+  enroll-wallet present --invitation <url> --card <file>
   enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]"
     );
     std::process::exit(2)

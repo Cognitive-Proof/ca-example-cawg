@@ -115,6 +115,7 @@ input.code { font: 700 26px/1 ui-monospace, Menlo, monospace; letter-spacing: 0.
 form.inline { display: flex; align-items: center; gap: 4px; margin-top: 12px; }
 
 .table { overflow-x: auto; }
+.table table { min-width: 600px; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); }
 th { color: var(--muted); font-weight: 600; font-size: 13px; }
@@ -190,7 +191,7 @@ dialog.wallet-dialog .wallet-bar { display: flex; justify-content: space-between
 dialog.wallet-dialog iframe { flex: 1; border: 0; width: 100%; }
 
 @media (max-width: 860px) {
-  .layout { grid-template-columns: 1fr; }
+  .layout { grid-template-columns: minmax(0, 1fr); }
   .summary { position: static; }
 }
 @media (max-width: 640px) {
@@ -210,7 +211,7 @@ dialog.wallet-dialog iframe { flex: 1; border: 0; width: 100%; }
 .copy-row { display: flex; gap: 8px; margin-top: 10px; }
 .copy-row input { font: 12.5px ui-monospace, Menlo, monospace; }
 pre.cmd { white-space: pre-wrap; word-break: break-all; background: var(--navy); color: #d9e4f5; border-radius: 10px; padding: 14px 16px; font: 12.5px/1.6 ui-monospace, Menlo, monospace; margin: 10px 0 0; }
-.fingerprint { font: 800 40px/1 ui-monospace, Menlo, monospace; letter-spacing: 0.12em; color: var(--navy); background: var(--blue-soft); border-radius: 14px; padding: 22px; text-align: center; margin: 18px 0; }
+.fingerprint { font: 800 26px/1.5 ui-monospace, Menlo, monospace; letter-spacing: 0.04em; color: var(--navy); background: var(--blue-soft); border-radius: 14px; padding: 22px; text-align: center; margin: 18px 0; }
 .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--blue); border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -3px; margin-right: 8px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .email { border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 0 0 12px; background: #fff; }

@@ -6,7 +6,7 @@ use std::{path::PathBuf, sync::Arc};
 use anyhow::{anyhow, Result};
 use axum::{
     extract::{Path, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -18,11 +18,13 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     ca::{policy, Ca},
-    didcomm::{agent::Agent, keys::KeyPair},
+    didcomm::{agent::Agent, keys::KeyPair, web},
     enroll::{self, InvitationView, Service},
     mail::Resend,
+    offer::{self, Offer},
+    person::{self, NameInput, PresenceInput},
     protocol::PIURI,
-    store::{CertRecord, Store},
+    store::{CertRecord, Enrollment, Store},
 };
 
 pub struct Config {
@@ -36,6 +38,12 @@ pub struct Config {
     pub web_dist: PathBuf,
     /// Sends real email when set; otherwise the outbox at /outbox stands in.
     pub resend: Option<Resend>,
+    /// Offers certificates for a verified person, after simulated checks of
+    /// made-up documents.
+    pub simulated_person: bool,
+    /// The did:web that signs AUTRA's membership cards, `autra::DID` but for
+    /// tests.
+    pub autra: String,
 }
 
 type AppState = Arc<Service>;
@@ -51,15 +59,32 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
             .as_ref()
             .map(|(c, k)| (c.as_path(), k.as_path())),
         format!("{origin}/crl"),
+        format!("{origin}/root.crl"),
     )?;
     let store = Store::open(&config.data_dir)?;
+    let offers = if config.simulated_person {
+        person::manifests(&origin, &web::did_from_origin(&origin))
+            .iter()
+            .map(|manifest| Offer::parse(&serde_json::to_vec(manifest)?))
+            .collect::<Result<_>>()?
+    } else {
+        vec![]
+    };
     let agent = Arc::new(Agent::new(
         &origin,
         &service_keys(&config.data_dir)?,
-        Service::ca_service(&[ca.root_fingerprint()], &origin),
+        Service::ca_service(&[ca.root_fingerprint()], &origin, &offers),
         &config.data_dir,
     )?);
-    let service = Service::new(agent, ca, store, &origin, config.resend.clone());
+    let service = Service::new(
+        agent,
+        ca,
+        store,
+        &origin,
+        config.resend.clone(),
+        offers,
+        &config.autra,
+    );
     service.resume().await?;
 
     let index = config.web_dist.join("index.html");
@@ -70,7 +95,17 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         .nest_service("/didcomm", service.agent.router())
         .route("/ca.pem", get(root_pem))
         .route("/crl", get(crl))
+        .route("/root.crl", get(root_crl))
         .route("/api/ca", get(ca_info))
+        .route("/agreement.txt", get(agreement))
+        .route("/offers/{name}", get(offer_manifest))
+        .route("/offers/{name}/agreement.txt", get(offer_agreement))
+        .route("/api/persons", post(create_person))
+        .route("/api/enrollments/{id}/card", post(card_invitation))
+        .route("/api/enrollments/{id}/document", post(check_document))
+        .route("/api/enrollments/{id}/name", post(check_name))
+        .route("/api/enrollments/{id}/presence", post(check_presence))
+        .route("/api/enrollments/{id}/abandon", post(abandon))
         .route("/api/enrollments", post(create_enrollment))
         .route("/api/enrollments/{id}", get(get_enrollment))
         .route("/api/enrollments/{id}/code", post(verify_code))
@@ -79,11 +114,11 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
             "/api/enrollments/{id}/invitation",
             post(enrollment_invitation),
         )
+        .route("/api/enrollments/{id}/chain.pem", get(chain_pem))
         .route("/api/enrollments/{id}/confirm", post(confirm))
         .route("/api/enrollments/{id}/revoke", post(revoke_enrollment))
         .route("/api/invitations", post(public_invitation))
         .route("/api/certificates", get(certificates))
-        .route("/api/certificates/{serial}/chain.pem", get(chain_pem))
         .route("/api/outbox", get(outbox))
         .fallback_service(ServeDir::new(&config.web_dist).fallback(ServeFile::new(index)))
         .with_state(service.clone());
@@ -141,6 +176,46 @@ async fn crl(State(svc): State<AppState>) -> Result<Response, ApiError> {
     Ok(([(header::CONTENT_TYPE, "application/pkix-crl")], svc.crl()?).into_response())
 }
 
+/// For the intermediate, which its certificate points here for.
+async fn root_crl(State(svc): State<AppState>) -> Result<Response, ApiError> {
+    Ok((
+        [(header::CONTENT_TYPE, "application/pkix-crl")],
+        svc.ca.root_crl()?,
+    )
+        .into_response())
+}
+
+/// The subscriber agreement for an email or a DID.
+async fn agreement() -> Response {
+    let kind = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+    (kind, enroll::AGREEMENT).into_response()
+}
+
+/// The offer at `/offers/{name}`.
+fn offer_at<'a>(svc: &'a Service, name: &str) -> Result<&'a Offer, ApiError> {
+    svc.offer(&format!("{}/offers/{name}", svc.origin))
+        .map_err(|e| ApiError::not_found(e.to_string()))
+}
+
+async fn offer_manifest(
+    State(svc): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let offer = offer_at(&svc, &name)?;
+    let mut all = person::manifests(&svc.origin, svc.agent.did()).into_iter();
+    all.find(|m| m["id"] == offer.reference.id.as_str())
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found("no such offer"))
+}
+
+async fn offer_agreement(
+    State(svc): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, ApiError> {
+    let kind = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+    Ok((kind, person::agreement(offer_at(&svc, &name)?)).into_response())
+}
+
 async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
     let (issued, revoked) = svc.store.read(|s| {
         (
@@ -158,13 +233,33 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
         "root_fingerprint": svc.ca.root_fingerprint(),
         "root_pem": svc.ca.root_pem(),
         "crl": svc.ca.crl_url(),
+        "root_crl": svc.ca.root_crl_url(),
         "policies": [
             { "oid": policy::WEB_ENROLLMENT, "method": "enrollment", "label": policy::label(policy::WEB_ENROLLMENT) },
             { "oid": policy::EMAIL_CODE, "method": "email-code", "label": policy::label(policy::EMAIL_CODE) },
+            { "oid": policy::DID, "method": "did", "label": policy::label(policy::DID) },
             { "oid": policy::DID_WEB, "method": "did-web", "label": policy::label(policy::DID_WEB) },
         ],
         "issued": issued,
         "revoked": revoked,
+        "agreement": {
+            "version": enroll::AGREEMENT_VERSION,
+            "url": format!("{}/agreement.txt", svc.origin),
+            "sha256": offer::digest(enroll::AGREEMENT),
+        },
+        "offers": svc.offers.iter().map(|o| json!({
+            "id": o.reference.id,
+            "title": o.manifest.title,
+            "summary": o.manifest.summary,
+            "document_types": o.document_types(),
+            "max_days": o.manifest.certificate.max_days,
+            "records": o.manifest.records.summary,
+            "agreement": o.manifest.agreement.url,
+            "page": person::page(&svc.origin, o),
+            "professional": o.is_professional(),
+            // A member of AUTRA's
+            "member": o.is_sponsor(),
+        })).collect::<Vec<_>>(),
         "email": if svc.resend.is_some() { "resend" } else { "outbox" },
     }))
 }
@@ -174,6 +269,9 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct NewEnrollment {
     email: String,
+    /// The digest of the subscriber agreement they accepted.
+    #[serde(default)]
+    agreement: String,
 }
 
 async fn create_enrollment(
@@ -181,25 +279,138 @@ async fn create_enrollment(
     Json(body): Json<NewEnrollment>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
-        json!({ "id": svc.create_enrollment(&body.email).await? }),
+        json!({ "id": svc.create_enrollment(&body.email, &body.agreement).await? }),
     ))
+}
+
+/// The cookie of a person's checks. It is sent back only to that
+/// enrollment's own API, and never from another site.
+fn session_cookie(svc: &Service, id: &str, token: &str) -> String {
+    let secure = if svc.origin.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!("{COOKIE}={token}; Path=/api/enrollments/{id}; HttpOnly; SameSite=Strict{secure}")
+}
+
+const COOKIE: &str = "person-session";
+
+/// The enrollment, if this browser may see it. A person's is only for the
+/// browser session that started it: its id alone gives nothing.
+fn allowed(svc: &Service, id: &str, headers: &HeaderMap) -> Result<Enrollment, ApiError> {
+    let missing = || ApiError::not_found("no such enrollment");
+    let e = svc.enrollment(id).ok_or_else(missing)?;
+    let Some(person) = &e.person else {
+        return Ok(e);
+    };
+    let sent = headers.get_all(header::COOKIE).iter();
+    let ours = sent
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .any(|(name, token)| name == COOKIE && offer::digest(token.as_bytes()) == person.session);
+    if ours {
+        Ok(e)
+    } else {
+        Err(missing())
+    }
+}
+
+#[derive(Deserialize)]
+struct NewPerson {
+    /// The offer's id.
+    offer: String,
+}
+
+async fn create_person(
+    State(svc): State<AppState>,
+    Json(body): Json<NewPerson>,
+) -> Result<Response, ApiError> {
+    let (id, token) = svc.create_person(&body.offer)?;
+    let cookie = [(header::SET_COOKIE, session_cookie(&svc, &id, &token))];
+    Ok((cookie, Json(json!({ "id": id }))).into_response())
+}
+
+#[derive(Deserialize)]
+struct Specimen {
+    specimen: String,
+}
+
+async fn card_invitation(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    Ok(Json(invitation_view(svc.invite_card(&id).await?)))
+}
+
+async fn check_document(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<Specimen>,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    svc.check_document(&id, &body.specimen)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn check_name(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<NameInput>,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    svc.check_name(&id, &body)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn check_presence(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<PresenceInput>,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    svc.check_presence(&id, &body)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn abandon(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    svc.abandon_person(&id)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 async fn get_enrollment(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let e = svc
-        .enrollment(&id)
-        .ok_or_else(|| ApiError::not_found("no such enrollment"))?;
+    let e = allowed(&svc, &id, &headers)?;
     let cert = e
         .serial
         .as_ref()
         .and_then(|s| svc.store.read(|st| st.certificates.get(s).cloned()));
-    let step = if !e.verified {
-        "verify"
-    } else if cert.is_some() {
+    let step = if cert.is_some() {
         "issued"
+    } else if let Some(p) = e.person.as_ref().filter(|p| p.failed || !e.verified) {
+        match &p.document {
+            _ if p.failed => "failed",
+            _ if p.member && p.card.is_none() => "card",
+            None => "document",
+            Some(_) if !p.presence_due() => "name",
+            Some(_) => "presence",
+        }
+    } else if !e.verified {
+        "verify"
     } else if e.confirmed {
         "issuing"
     } else if e.fingerprint.is_some() {
@@ -207,8 +418,50 @@ async fn get_enrollment(
     } else {
         "connect"
     };
+    let approved = cert.as_ref().and_then(|c| c.approved.as_ref());
+    let (document, professional, card) = match (approved, &e.person) {
+        (Some(a), _) => {
+            let found = &a.evidence;
+            (
+                Some(&found.document),
+                found.name.as_ref(),
+                found.card.as_ref(),
+            )
+        }
+        (None, Some(p)) => (p.document.as_ref(), p.name.as_ref(), p.card.as_ref()),
+        (None, None) => (None, None, None),
+    };
+    // The one to certify, once it is known
+    let name = document
+        .filter(|_| step != "name")
+        .and_then(|d| person::names(d, professional, card).ok())
+        .map(|n| n.full());
     Ok(Json(json!({
         "id": e.id,
+        "person": e.person.as_ref().map(|p| json!({
+            "document": document,
+            "name": name,
+            "specimens": if step == "document" {
+                let list = person::documents(p, crate::now_secs());
+                json!(list.iter().map(|(id, d)| json!({ "id": id, "document": d })).collect::<Vec<_>>())
+            } else {
+                json!([])
+            },
+            "requested": p.requested,
+            "professional": p.professional,
+            "offer": p.offer.id,
+            "professional_name": professional,
+            "member": p.member,
+            "card": card,
+            // `waiting` for a wallet, or `asked` once one connected
+            "card_request": p.card_invitation.as_ref().map(|_| if p.card_asked { "asked" } else { "waiting" }),
+            "names": if step == "name" {
+                let list = person::NAME_SPECIMENS.iter();
+                json!(list.map(|n| json!({ "id": n.id, "name": n.name, "evidence": n.evidence })).collect::<Vec<_>>())
+            } else {
+                json!([])
+            },
+        })),
         "email": e.email,
         "step": step,
         "verified": e.verified,
@@ -229,8 +482,10 @@ struct Code {
 async fn verify_code(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Code>,
 ) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
     svc.verify_web_code(&id, &body.code)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -238,7 +493,9 @@ async fn verify_code(
 async fn resend_code(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
     svc.send_web_code(&id).await?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -246,7 +503,9 @@ async fn resend_code(
 async fn enrollment_invitation(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
     Ok(Json(invitation_view(svc.invite_enrollment(&id).await?)))
 }
 
@@ -258,28 +517,43 @@ struct Confirm {
 async fn confirm(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<Confirm>,
 ) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
     svc.confirm(&id, &body.fingerprint)?;
     Ok(Json(json!({ "ok": true })))
 }
 
 /// The enrollment's id is the capability to revoke its certificate from
-/// the website (for a wallet that lost its key).
+/// the website (for a wallet that lost its key). For a person it also takes
+/// the browser session.
 async fn revoke_enrollment(
     State(svc): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let serial = svc
-        .enrollment(&id)
-        .and_then(|e| e.serial)
+    let serial = allowed(&svc, &id, &headers)?
+        .serial
         .ok_or_else(|| ApiError::not_found("no certificate for this enrollment"))?;
     svc.revoke(&serial, "keyCompromise")?;
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn public_invitation(State(svc): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(invitation_view(svc.invite_public().await?)))
+#[derive(Deserialize)]
+struct NewInvitation {
+    /// The digest of the subscriber agreement, if they accepted it. Only a
+    /// person's new certificate needs it.
+    agreement: Option<String>,
+}
+
+async fn public_invitation(
+    State(svc): State<AppState>,
+    body: Option<Json<NewInvitation>>,
+) -> Result<Json<Value>, ApiError> {
+    let agreement = body.and_then(|Json(b)| b.agreement);
+    let view = svc.invite_public(agreement.as_deref()).await?;
+    Ok(Json(invitation_view(view)))
 }
 
 fn invitation_view(view: InvitationView) -> Value {
@@ -296,6 +570,7 @@ fn invitation_view(view: InvitationView) -> Value {
 
 // ---- Certificates, outbox ----
 
+/// For its holder, on the page of their enrollment.
 fn cert_view(c: &CertRecord) -> Value {
     json!({
         "serial": c.serial,
@@ -306,6 +581,7 @@ fn cert_view(c: &CertRecord) -> Value {
         "method": c.method,
         "policy": c.policy,
         "policy_label": policy::label(&c.policy),
+        "level": policy::level(&c.policy).map(policy::label),
         "issued": c.issued,
         "not_after": c.not_after,
         "acked": c.acked,
@@ -315,22 +591,40 @@ fn cert_view(c: &CertRecord) -> Value {
     })
 }
 
+/// For everybody: not whose it is, nor what tells. That goes for services too,
+/// so the list doesn't have to tell a name from a host.
+fn public_view(c: &CertRecord) -> Value {
+    json!({
+        "serial": c.serial,
+        "profile": c.profile,
+        "method": c.method,
+        "policy_label": policy::label(&c.policy),
+        "level": policy::level(&c.policy).map(policy::label),
+        "issued": c.issued,
+        "not_after": c.not_after,
+        "acked": c.acked,
+        "revoked": c.revoked.as_ref().map(|r| json!({ "at": r.at, "reason": r.reason })),
+    })
+}
+
 async fn certificates(State(svc): State<AppState>) -> Json<Value> {
     let mut list: Vec<Value> = svc
         .store
-        .read(|s| s.certificates.values().map(cert_view).collect());
+        .read(|s| s.certificates.values().map(public_view).collect());
     list.sort_by_key(|c| -c["issued"].as_i64().unwrap_or_default());
     Json(json!(list))
 }
 
 async fn chain_pem(
     State(svc): State<AppState>,
-    Path(serial): Path<String>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let serial = allowed(&svc, &id, &headers)?.serial.unwrap_or_default();
     let pem = svc
         .store
         .read(|s| s.certificates.get(&serial).map(|c| c.chain_pem.clone()))
-        .ok_or_else(|| ApiError::not_found("no such certificate"))?;
+        .ok_or_else(|| ApiError::not_found("no certificate for this enrollment"))?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-pem-file".to_string()),
