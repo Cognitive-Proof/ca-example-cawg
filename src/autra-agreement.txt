@@ -1,0 +1,30 @@
+NotSSL Example: subscriber agreement for an AUTRA member's test certificate
+Version 2026-12
+
+This is a demonstration. NotSSL Example is not a real certificate authority,
+and AUTRA is a made-up organization. The ID check and the presence check are
+simulated. AUTRA's membership card is checked, but AUTRA approves everybody
+who applies, and nobody at AUTRA approved this certificate. The level of
+assurance in the certificate, LOA2, is a test value.
+
+By approving, you agree that:
+
+1. The name, organization and dates in the preview are what you expect, and
+   the name is one that the public knows you by.
+2. The certificate is for testing only. You won't present it as proof of who
+   anybody is.
+3. The certificate says that you are a member of AUTRA. It doesn't say that
+   you work for AUTRA or speak for it.
+4. Your legal name isn't in the certificate, but you aren't anonymous. This CA
+   keeps your legal name with the details of your card, and may have to
+   disclose it.
+5. The certificate, with the name and AUTRA in it, goes into every file you
+   sign with it. Files you have shared can't be changed afterwards. This CA's
+   public page, /certificates, lists the certificate, but no name.
+6. The certificate gives you no exclusive right to the name. The CA revokes it
+   if you weren't known by the name, or the name misleads people.
+7. You revoke the certificate if you leave AUTRA. In this demonstration the CA
+   doesn't find that out by itself.
+8. You keep the private key to yourself, and revoke the certificate if the
+   key is lost or somebody else may have it.
+9. The CA may revoke the certificate at any time.

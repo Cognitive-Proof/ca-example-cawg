@@ -26,6 +26,8 @@ struct Ca {
     origin: String,
     http: reqwest::Client,
     dir: tempfile::TempDir,
+    /// Who signs AUTRA's membership cards.
+    autra: String,
     /// Everything the server runs: dropping it is the process dying.
     server: Option<tokio::runtime::Runtime>,
 }
@@ -36,6 +38,7 @@ async fn serve(
     origin: &str,
     resend: Option<Resend>,
     simulated_person: bool,
+    autra: &str,
     listener: std::net::TcpListener,
 ) -> tokio::runtime::Runtime {
     let config = Config {
@@ -45,6 +48,7 @@ async fn serve(
         web_dist: dir.join("dist"),
         resend,
         simulated_person,
+        autra: autra.into(),
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -78,14 +82,19 @@ impl Ca {
 
     /// `person`: with the offer for a verified person.
     async fn start_offering(resend: Option<Resend>, person: bool) -> Ca {
+        Self::start_knowing(resend, person, ca_example_cawg::autra::DID).await
+    }
+
+    async fn start_knowing(resend: Option<Resend>, person: bool, autra: &str) -> Ca {
         let dir = tempfile::tempdir().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-        let server = serve(dir.path(), &origin, resend, person, listener).await;
+        let server = serve(dir.path(), &origin, resend, person, autra, listener).await;
         Ca {
             origin,
             http: reqwest::Client::new(),
             dir,
+            autra: autra.into(),
             server: Some(server),
         }
     }
@@ -113,7 +122,17 @@ impl Ca {
         };
         between(self.dir.path());
         self.http = reqwest::Client::new();
-        self.server = Some(serve(self.dir.path(), &self.origin, None, true, listener).await);
+        self.server = Some(
+            serve(
+                self.dir.path(),
+                &self.origin,
+                None,
+                true,
+                &self.autra,
+                listener,
+            )
+            .await,
+        );
     }
 
     /// The files of open invitations.
@@ -1688,6 +1707,7 @@ async fn a_did_key_certificate_is_not_renewed() {
 mod person {
     use super::*;
     use ca_example_cawg::{
+        autra,
         didcomm::{
             client::{WalletClient, WsSession},
             proof::{self, PROOF},
@@ -1698,7 +1718,8 @@ mod person {
         },
         wallet::csr_der,
     };
-    use owt_didcomm::{Attachment, Message};
+    use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
+    use owt_vc::ldp::{self, ProofOptions};
 
     /// One browser session on the page.
     #[derive(Clone)]
@@ -2364,7 +2385,8 @@ mod person {
             service(&did),
             json!([
                 format!("{}/offers/verified-person", on.origin),
-                format!("{}/offers/professional-name", on.origin)
+                format!("{}/offers/professional-name", on.origin),
+                format!("{}/offers/autra-member", on.origin)
             ])
         );
 
@@ -2375,6 +2397,7 @@ mod person {
             "/offers/verified-person",
             "/offers/verified-person/agreement.txt",
             "/offers/professional-name",
+            "/offers/autra-member",
         ] {
             let res = off.http.get(format!("{}{path}", off.origin)).send().await;
             assert_eq!(res.unwrap().status(), 404, "{path}");
@@ -2388,5 +2411,328 @@ mod person {
             code_of(&hand.ask(request).await),
             problem::UNSUPPORTED_OFFER
         );
+    }
+    /// AUTRA: its did.json, and cards signed with its key.
+    struct Autra {
+        did: String,
+        key: Ed25519KeyPair,
+    }
+
+    impl Autra {
+        async fn start() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let did = format!("did:web:127.0.0.1%3A{port}");
+            let key = Ed25519KeyPair::generate();
+            let owt_didcomm::PublicKey::Ed25519(public) = key.public() else {
+                unreachable!()
+            };
+            let id = format!("{did}#key-1");
+            // As the site publishes it
+            let doc = json!({
+                "id": did,
+                "verificationMethod": [{
+                    "id": id,
+                    "type": "Ed25519VerificationKey2018",
+                    "controller": did,
+                    "publicKeyBase58": bs58::encode(public).into_string()
+                }],
+                "assertionMethod": [id]
+            });
+            let route = axum::routing::get(move || std::future::ready(axum::Json(doc.clone())));
+            let router = axum::Router::new().route("/.well-known/did.json", route);
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            Self { did, key }
+        }
+
+        fn card(&self, change: impl Fn(&mut Value)) -> Value {
+            let day = |days: i64| {
+                let at = ca_example_cawg::now_secs() + days * 24 * 60 * 60;
+                enroll::rfc3339(at)
+            };
+            let mut card = json!({
+                "@context": ["https://www.w3.org/2018/credentials/v1", autra::CONTEXT],
+                "type": ["VerifiableCredential", autra::CARD_TYPE],
+                "issuer": self.did,
+                "issuanceDate": day(-1),
+                "expirationDate": day(200),
+                "credentialSubject": {
+                    "professional_name": "Jane Sterling",
+                    "given_name": "Jane",
+                    "family_name": "Smith",
+                    "membership_number": "AUTRA-00123456",
+                    "membership_category": "full",
+                    "membership_status": "active",
+                    "good_standing": true,
+                    "portrait": "data:image/jpeg;base64,PORTRAIT"
+                }
+            });
+            change(&mut card);
+            let options = ProofOptions {
+                proof_type: "Ed25519Signature2018".into(),
+                verification_method: format!("{}#key-1", self.did),
+                proof_purpose: "assertionMethod".into(),
+                created: day(-1),
+                challenge: None,
+                domain: None,
+            };
+            ldp::sign(&card, &options, &self.key, &autra::contexts()).unwrap()
+        }
+    }
+
+    async fn ca_of(autra: &Autra) -> Arc<Ca> {
+        Arc::new(Ca::start_knowing(None, true, &autra.did).await)
+    }
+
+    impl Page {
+        async fn card_invitation(&self) -> String {
+            let invitation = self.ok("card", json!({})).await;
+            invitation["url"].as_str().unwrap().into()
+        }
+
+        /// A member who showed their card.
+        async fn with_card(ca: &Arc<Ca>, card: &Value) -> Self {
+            let page = Self::start_for(ca, "autra-member").await;
+            let url = page.card_invitation().await;
+            wallet::present_card(&url, card).await.unwrap();
+            page
+        }
+
+        /// With all checks passed, for a member.
+        async fn member(ca: &Arc<Ca>, card: &Value) -> Self {
+            let page = Self::with_card(ca, card).await;
+            page.ok("document", json!({ "specimen": "member" })).await;
+            page.ok("presence", presence(true)).await;
+            page
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_of_autra_is_certified_with_autra_and_without_the_legal_name() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let card = autra.card(|_| {});
+        let page = Page::member(&ca, &card).await;
+        let (cert, prompt) = enroll(&page, true).await;
+        let cert = cert.unwrap();
+
+        let (planned, terms) = &prompt.shown[0];
+        assert_eq!(
+            (planned.name(), planned.organization(), &*planned.kind),
+            ("Jane Sterling", Some("AUTRA"), "sponsor")
+        );
+        assert!(terms.contains("doesn't say that"));
+        let leaf = leaf(&cert);
+        planned.check_leaf(&leaf).unwrap();
+        assert_eq!(
+            leaf.subject,
+            [
+                ("commonName", "Jane Sterling"),
+                ("pseudonym", "Jane Sterling"),
+                ("organizationName", "AUTRA"),
+                ("organizationIdentifier", "NTRXU-TEST-AUTRA")
+            ]
+            .map(|(kind, value)| (kind.to_string(), value.to_string()))
+        );
+        assert_eq!(
+            leaf.directory_names,
+            std::slice::from_ref(&leaf.subject_der)
+        );
+        assert_eq!(
+            leaf.policies,
+            [policy::SIMULATED_AUTRA_MEMBER, policy::TEST_LOA2]
+        );
+        // It ends with the card
+        let ends = card["expirationDate"].as_str().unwrap();
+        assert_eq!(enroll::rfc3339(leaf.not_after), ends);
+
+        // The CA keeps what the card said, but not the photo
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        assert!(!state.contains("PORTRAIT"));
+        let state: Value = serde_json::from_str(&state).unwrap();
+        let kept = &state["certificates"][&cert.serial]["approved"]["evidence"];
+        assert_eq!(kept["card"]["membership_number"], "AUTRA-00123456");
+        assert_eq!(kept["card"]["issuer"], autra.did.as_str());
+        assert_eq!(kept["document"]["family_name"], "Smith");
+
+        // None of it is in the certificate or anywhere public
+        let der: Vec<u8> = x509::pem_chain(&cert.chain_pem).unwrap().concat();
+        let public = ca.get("/api/certificates").await.to_string();
+        let shown = serde_json::to_string(planned).unwrap();
+        assert!(!public.contains("Sterling"));
+        for private in ["Smith", "00123456", "SPECIMEN", "Passport"] {
+            assert!(!public.contains(private) && !shown.contains(private));
+            assert!(!der.windows(private.len()).any(|w| w == private.as_bytes()));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_good_card_there_is_no_certificate() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let page = Page::start_for(&ca, "autra-member").await;
+        assert_eq!(page.view().await["step"], "card");
+        for (action, body) in [
+            ("document", json!({ "specimen": "passport" })),
+            ("document", json!({ "specimen": "member" })),
+            ("name", name("stella", true)),
+            ("presence", presence(true)),
+            ("invitation", json!({})),
+        ] {
+            page.refused(action, body).await;
+        }
+
+        let other = Autra::start().await;
+        let mut changed = autra.card(|_| {});
+        changed["credentialSubject"]["professional_name"] = json!("Somebody Famous");
+        let lapsed = |c: &mut Value| c["credentialSubject"]["good_standing"] = json!(false);
+        let expired = |c: &mut Value| c["expirationDate"] = json!("2026-01-01T00:00:00Z");
+        for (card, why) in [
+            (other.card(|_| {}), "AUTRA"),
+            (other.card(|c| c["issuer"] = json!(autra.did)), "accepted"),
+            (changed, "signature"),
+            (autra.card(lapsed), "good standing"),
+            (autra.card(expired), "expired"),
+        ] {
+            let url = page.card_invitation().await;
+            let told = wallet::present_card(&url, &card).await.unwrap_err();
+            assert!(told.to_string().contains(why), "{why}: {told}");
+            // The page says it too, and takes another card
+            let mut view = page.view().await;
+            while !view["person"]["card_request"].is_null() {
+                view = page.view().await;
+            }
+            assert_eq!(view["error"], told.to_string());
+            assert_eq!(view["step"], "card");
+            assert!(view["person"]["card"].is_null());
+        }
+
+        // An invitation is for one wallet, and a new one ends the last
+        let last = page.card_invitation().await;
+        let url = page.card_invitation().await;
+        assert!(wallet::present_card(&last, &autra.card(|_| {}))
+            .await
+            .is_err());
+        wallet::present_card(&url, &autra.card(|_| {}))
+            .await
+            .unwrap();
+        assert!(wallet::present_card(&url, &autra.card(|_| {}))
+            .await
+            .is_err());
+        page.refused("card", json!({})).await;
+        assert_eq!(page.view().await["step"], "document");
+        assert_eq!(issued(&ca).await, 0);
+    }
+
+    #[tokio::test]
+    async fn the_id_has_to_be_the_members() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let page = Page::with_card(&ca, &autra.card(|_| {})).await;
+        let why = page
+            .refused("document", json!({ "specimen": "passport" }))
+            .await;
+        assert!(why.contains("legal name"), "{why}");
+        page.refused("presence", presence(true)).await;
+        page.ok("document", json!({ "specimen": "member" })).await;
+        page.refused("name", name("stella", true)).await;
+
+        // Not the person in front of the camera: the card is forgotten too
+        page.ok("presence", presence(false)).await;
+        let view = page.view().await;
+        assert_eq!(view["step"], "failed");
+        assert!(view["person"]["card"].is_null());
+        page.refused("card", json!({})).await;
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        assert!(!state.contains("Sterling") && !state.contains("Smith"));
+
+        // Nor do these checks count for another offer
+        let page = Page::member(&ca, &autra.card(|_| {})).await;
+        let mut hand = Hand::new(&page.invitation().await).await;
+        let request = hand.request(&offer_at(&ca, "professional-name").await);
+        assert_eq!(code_of(&hand.ask(request).await), problem::OFFER_CHANGED);
+        // The other pages take no card
+        let page = Page::start_for(&ca, "professional-name").await;
+        page.refused("card", json!({})).await;
+        assert_eq!(issued(&ca).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_card_can_be_shown_again_after_a_restart() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let page = Page::start_for(&ca, "autra-member").await;
+        let url = page.card_invitation().await;
+        assert_eq!(page.view().await["person"]["card_request"], "waiting");
+        let Page {
+            ca: held,
+            id,
+            cookie,
+            offer,
+        } = page;
+        drop(held);
+        let mut inner = Arc::into_inner(ca).unwrap();
+        inner.restart(|_| {}).await;
+        let ca = Arc::new(inner);
+        let page = Page {
+            ca,
+            id,
+            cookie,
+            offer,
+        };
+        let view = page.view().await;
+        assert!(view["error"].as_str().unwrap().contains("restarted"));
+        assert!(view["person"]["card_request"].is_null());
+        assert!(wallet::present_card(&url, &autra.card(|_| {}))
+            .await
+            .is_err());
+        let url = page.card_invitation().await;
+        wallet::present_card(&url, &autra.card(|_| {}))
+            .await
+            .unwrap();
+        assert_eq!(page.view().await["step"], "document");
+    }
+
+    /// Keeps the first request for a card that an agent gets.
+    struct Asked(tokio::sync::mpsc::UnboundedSender<Value>);
+
+    #[async_trait::async_trait]
+    impl owt_agent::Protocol for Asked {
+        fn protocols(&self) -> &[&str] {
+            &["https://didcomm.org/present-proof/2.0"]
+        }
+
+        async fn handle(
+            &self,
+            _: &owt_agent::Agent,
+            inbound: &owt_agent::Inbound,
+        ) -> owt_agent::Result<owt_agent::Outcome> {
+            let _ = self.0.send(json!(inbound.message.type_));
+            Ok(owt_agent::Outcome::Done)
+        }
+    }
+
+    /// A wallet that has an endpoint of its own, and doesn't know that this
+    /// CA only answers on a WebSocket.
+    #[tokio::test]
+    async fn an_ordinary_wallet_is_asked_for_the_card() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let page = Page::start_for(&ca, "autra-member").await;
+        let url = page.card_invitation().await;
+        let wallet = owt_agent::Agent::new(owt_agent::AgentConfig {
+            endpoint: Some("http://127.0.0.1:9".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let (tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        wallet.register(Arc::new(Asked(tx)));
+        wallet.accept_invitation(&url).await.unwrap();
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked.recv());
+        assert_eq!(
+            asked.await.unwrap().unwrap(),
+            "https://didcomm.org/present-proof/2.0/request-presentation"
+        );
+        assert_eq!(page.view().await["person"]["card_request"], "asked");
     }
 }

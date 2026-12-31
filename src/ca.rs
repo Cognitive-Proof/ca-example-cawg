@@ -37,6 +37,11 @@ pub mod policy {
     /// checked in the same way: all simulated. For testing only.
     pub const SIMULATED_PROFESSIONAL_NAME: &str = "2.25.324397068504050875702893147184201921135";
 
+    /// The professional name of a member of AUTRA, and AUTRA, after a real check
+    /// of the membership card and a simulated one of the person. For testing
+    /// only.
+    pub const SIMULATED_AUTRA_MEMBER: &str = "2.25.331629477293032862063816396355938335693";
+
     /// A person's DID, which lists the key.
     pub const DID: &str = "2.25.145964719859212272442591061616656573491";
 
@@ -52,7 +57,9 @@ pub mod policy {
     pub fn level(oid: &str) -> Option<&'static str> {
         match oid {
             WEB_ENROLLMENT | EMAIL_CODE | DID => Some(TEST_LOA1),
-            SIMULATED_PERSON | SIMULATED_PROFESSIONAL_NAME => Some(TEST_LOA2),
+            SIMULATED_PERSON | SIMULATED_PROFESSIONAL_NAME | SIMULATED_AUTRA_MEMBER => {
+                Some(TEST_LOA2)
+            }
             _ => None,
         }
     }
@@ -74,6 +81,7 @@ pub mod policy {
             EMAIL_CODE => "Email code",
             SIMULATED_PERSON => "Verified person (simulated test)",
             SIMULATED_PROFESSIONAL_NAME => "Professional name (simulated test)",
+            SIMULATED_AUTRA_MEMBER => "AUTRA member (simulated test)",
             DID => "DID",
             DID_WEB => "did:web",
             TEST_LOA1 => "LOA1 (test)",
@@ -96,7 +104,7 @@ pub enum Subject<'a> {
     /// A service, by origin (`https://host`).
     Service(&'a str),
     /// A person, by the names in their identity document or a professional
-    /// name.
+    /// name, with the organization that sponsors the certificate if one does.
     Person(&'a [Attribute]),
 }
 
@@ -489,6 +497,8 @@ fn attribute_oid(kind: &str) -> Result<[u64; 4]> {
         "surname" => [2, 5, 4, 4],
         "givenName" => [2, 5, 4, 42],
         "pseudonym" => [2, 5, 4, 65],
+        "organizationName" => [2, 5, 4, 10],
+        "organizationIdentifier" => [2, 5, 4, 97],
         _ => bail!("the subject can't have a {kind}"),
     })
 }

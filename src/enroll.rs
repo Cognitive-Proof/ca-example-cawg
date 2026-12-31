@@ -77,7 +77,9 @@ pub struct Service {
     pub resend: Option<Resend>,
     /// The offers for a verified person, if they are on.
     pub offers: Vec<Offer>,
-    http: reqwest::Client,
+    /// The did:web that signs AUTRA's membership cards.
+    pub autra: String,
+    pub(crate) http: reqwest::Client,
 }
 
 /// An invitation for the website to show.
@@ -127,6 +129,7 @@ impl Service {
         origin: &str,
         resend: Option<Resend>,
         offers: Vec<Offer>,
+        autra: &str,
     ) -> Arc<Self> {
         let http = web::client();
         Arc::new(Self {
@@ -136,6 +139,7 @@ impl Service {
             origin: origin.trim_end_matches('/').to_string(),
             resend,
             offers,
+            autra: autra.into(),
             http,
         })
     }
@@ -423,6 +427,22 @@ impl Service {
     /// enrollment in the middle of one needs a new invitation. Call it once,
     /// before serving.
     pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        // Nobody waits for a wallet with a card any more
+        let waits = |e: &Enrollment| {
+            e.person
+                .as_ref()
+                .is_some_and(|p| p.card_invitation.is_some())
+        };
+        if self.store.read(|s| s.enrollments.values().any(waits)) {
+            self.store.write(|s| {
+                for e in s.enrollments.values_mut().filter(|e| waits(e)) {
+                    e.error = Some("the CA restarted before your wallet showed the card".into());
+                    if let Some(p) = &mut e.person {
+                        p.card_invitation = None;
+                    }
+                }
+            })?;
+        }
         let interrupted = |e: &Enrollment| {
             let asked = e.person.as_ref().is_some_and(|p| p.requested && !p.failed);
             e.serial.is_none() && (e.fingerprint.is_some() || asked)
@@ -620,7 +640,9 @@ impl Conn {
         });
         if let Some(Checked { offer, .. }) = &req.offer {
             body["offer"] = json!(offer.reference);
-            body["page"] = json!([offer.document]);
+            if let Some(document) = &offer.document {
+                body["page"] = json!([document]);
+            }
         }
         let mut code_hash = None;
         if req.method == Method::EmailCode {
@@ -894,16 +916,17 @@ impl Conn {
         let (offer, evidence) = (&checked.offer, &checked.evidence);
         let document = &evidence.document;
         let now = now_secs();
-        let names = match person::names(document, evidence.name.as_ref()) {
+        let names = match person::names(document, evidence.name.as_ref(), evidence.card.as_ref()) {
             Ok(names) => names,
             Err(e) => return refuse(problem::PROOFING_FAILED, format!("{e:#}")),
         };
         let longest = now + offer.manifest.certificate.max_days * DAY;
-        let ends = offer::day(&document.expiry_date)?.min(longest);
+        let card = evidence.card.as_ref().map_or(longest, |c| c.expires);
+        let ends = offer::day(&document.expiry_date)?.min(card).min(longest);
         if ends < now + DAY {
             return refuse(
                 problem::PROOFING_FAILED,
-                "the document expires too soon for a certificate",
+                "the document or the card expires too soon for a certificate",
             );
         }
         let (not_before, not_after) = self.svc.ca.validity(Some(ends));
@@ -1262,7 +1285,7 @@ impl Conn {
                 problem::ENROLLMENT_NOT_FOUND,
                 format!(
                     "start at {} and use the invitation it shows",
-                    offer.manifest.page
+                    person::page(&self.svc.origin, offer)
                 ),
             )
         };

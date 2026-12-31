@@ -264,7 +264,11 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 Each comes as a Report Problem 2.0 message, `{ "code", "comment" }`, with `pthid` = the request
 id. Show the person the `comment`.
 
-A certificate with a verified person's name or professional name (LOA2, simulated) also needs an offer, a `preview` and an `approval`,
+For a certificate as an [AUTRA member](../README.md#an-autra-member-simulated), the CA first asks for the membership card, on an invitation of its
+own with the goal code `request-proof`. That invitation has only a WebSocket endpoint: ping on it with `return_route: "all"`, and keep it open
+until the CA's `ack` or problem report.
+
+A certificate with a verified person's name or professional name, or for an AUTRA member (LOA2, simulated), also needs an offer, a `preview` and an `approval`,
 which this guide and the copy of the protocol in `docs/` don't cover yet. See the README, `src/wallet.rs`
 and [the current draft](https://github.com/Cognitive-Proof/did-com-o-tron/pull/11).
 

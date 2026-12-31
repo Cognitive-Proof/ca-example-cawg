@@ -14,10 +14,13 @@
 //! - `EMAIL_FROM`: the sender for Resend, on a domain verified there
 //! - `SIMULATED_PERSON=1`: offer certificates for a verified person at
 //!   /person, with made-up documents and simulated checks (default off)
+//! - `AUTRA_DID` (default `did:web:autra.utopia-world.dev`): who signs the
+//!   membership cards for /person/autra, e.g. `did:web:localhost%3A4000`
 
 use std::{future::IntoFuture as _, path::PathBuf, sync::Arc, time::Duration};
 
 use ca_example_cawg::{
+    autra,
     enroll::Service,
     http::{build, Config},
     mail::Resend,
@@ -51,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(|_| "web/dist".into()),
         resend: Resend::from_env(),
         simulated_person: std::env::var("SIMULATED_PERSON").is_ok_and(|v| v == "1"),
+        autra: std::env::var("AUTRA_DID").unwrap_or_else(|_| autra::DID.into()),
     };
     match &config.resend {
         Some(r) => tracing::info!("email through Resend, from {}", r.from),

@@ -19,8 +19,9 @@ use std::{
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use owt_agent::{
-    protocols::{problem_report, PROBLEM_REPORT, REPORT_PROBLEM_PROTOCOL},
+    protocols::{problem_report, GOAL_CODE_REQUEST_PROOF, PROBLEM_REPORT, REPORT_PROBLEM_PROTOCOL},
     records::canonical_did,
     AgentConfig, AgentError, AgentEvent, Connection, Hooks, Invitation, Outcome, OwnDid,
     PeerMethod, Protocol,
@@ -30,7 +31,7 @@ use owt_didcomm::{
     Message, PublicKey,
 };
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     didcomm::{
@@ -38,6 +39,7 @@ use crate::{
         open::{OpenInvitation, OpenInvitations},
         proof::{self, message_digest},
     },
+    now_secs,
     protocol::{self, PIURI},
     store::{Exchange, Receipt},
 };
@@ -59,7 +61,24 @@ pub struct Pending {
     pub inbox: mpsc::UnboundedReceiver<Inbound>,
 }
 
+/// An invitation to show a membership card, for its handler. It isn't
+/// restored after a restart: the page makes a new one.
+pub struct CardPending {
+    pub invitation: Invitation,
+    /// Told when a wallet takes the invitation, to be asked for the card.
+    pub connected: oneshot::Receiver<()>,
+    pub inbox: mpsc::UnboundedReceiver<Inbound>,
+}
+
+/// What an invitation is for.
+enum Purpose {
+    Enroll,
+    /// To show a card: whom to tell that a wallet connected.
+    Card(Option<oneshot::Sender<()>>),
+}
+
 struct Enrollment {
+    purpose: Purpose,
     our_did: String,
     /// The framework's connection, once a wallet took the invitation.
     connection: Option<String>,
@@ -115,6 +134,9 @@ impl Hooks for Enrollments {
                     .find(|(_, e)| e.our_did == connection.our_did)
                     .map(|(id, e)| {
                         e.connection = Some(connection.id.clone());
+                        if let Purpose::Card(told) = &mut e.purpose {
+                            let _ = told.take().map(|told| told.send(()));
+                        }
                         id.clone()
                     })
             };
@@ -123,6 +145,52 @@ impl Hooks for Enrollments {
                 self.open.remove(&id);
             }
         }
+    }
+}
+
+impl Enrollments {
+    /// Gives a message to the handler of its connection, if that is for the
+    /// right purpose. Returns none if there is no such handler.
+    fn deliver(
+        &self,
+        inbound: &owt_agent::Inbound,
+        fits: impl Fn(&Purpose) -> bool,
+    ) -> owt_agent::Result<Option<Outcome>> {
+        let message = &inbound.message;
+        let mut running = self.running.lock().unwrap();
+        let ours = running
+            .values_mut()
+            .find(|e| e.connection.as_ref() == Some(&inbound.connection_id));
+        let Some(e) = ours.filter(|e| fits(&e.purpose)) else {
+            return Ok(None);
+        };
+        let retried = e.retried(message);
+        if let Some(outcome) = retried.map_err(|e| AgentError::Protocol(format!("{e:#}")))? {
+            return Ok(Some(outcome));
+        }
+        let from = message.from.clone().unwrap_or_default();
+        let message = message.clone();
+        let sent = e.inbox.send(Inbound { message, from });
+        Ok(sent.is_ok().then_some(Outcome::Done))
+    }
+}
+
+/// Present Proof 2.0, only for the answer to a request for a card.
+struct CardProtocol(Arc<Enrollments>);
+
+#[async_trait]
+impl Protocol for CardProtocol {
+    fn protocols(&self) -> &[&str] {
+        &["https://didcomm.org/present-proof/2.0"]
+    }
+
+    async fn handle(
+        &self,
+        _: &owt_agent::Agent,
+        inbound: &owt_agent::Inbound,
+    ) -> owt_agent::Result<Outcome> {
+        let card = |purpose: &Purpose| matches!(purpose, Purpose::Card(_));
+        Ok(self.0.deliver(inbound, card)?.unwrap_or(Outcome::NotMine))
     }
 }
 
@@ -146,27 +214,14 @@ impl Protocol for EnrollProtocol {
         inbound: &owt_agent::Inbound,
     ) -> owt_agent::Result<Outcome> {
         let message = &inbound.message;
-        let delivered = {
-            let mut enrollments = self.0.running.lock().unwrap();
-            let enrollment = enrollments
-                .values_mut()
-                .find(|e| e.connection.as_ref() == Some(&inbound.connection_id));
-            match enrollment {
-                Some(e) => {
-                    let retried = e.retried(message);
-                    match retried.map_err(|e| AgentError::Protocol(format!("{e:#}")))? {
-                        Some(outcome) => return Ok(outcome),
-                        None => {
-                            let from = message.from.clone().unwrap_or_default();
-                            let message = message.clone();
-                            e.inbox.send(Inbound { message, from }).is_ok()
-                        }
-                    }
-                }
-                None => false,
-            }
-        };
-        if delivered || message.type_ == PROBLEM_REPORT {
+        let report = message.type_ == PROBLEM_REPORT;
+        let delivered = self.0.deliver(inbound, |purpose| {
+            report || matches!(purpose, Purpose::Enroll)
+        })?;
+        if let Some(outcome) = delivered {
+            return Ok(outcome);
+        }
+        if report {
             return Ok(Outcome::Done);
         }
         Ok(Outcome::Reply(Box::new(problem_report(
@@ -179,6 +234,7 @@ impl Protocol for EnrollProtocol {
 
 pub struct Agent {
     didcomm: owt_agent::Agent,
+    origin: String,
     did: String,
     did_json: Value,
     /// Signs the CA's challenges and previews.
@@ -232,8 +288,10 @@ impl Agent {
         }
         let didcomm = owt_agent::Agent::new(config)?;
         didcomm.register(Arc::new(EnrollProtocol(enrollments.clone())));
+        didcomm.register(Arc::new(CardProtocol(enrollments.clone())));
         Ok(Self {
             didcomm,
+            origin: origin.to_string(),
             did: web.did,
             did_json,
             key: service_keys.ed25519.clone(),
@@ -299,6 +357,61 @@ impl Agent {
         Ok(self.wait_for_wallet(open))
     }
 
+    /// Creates an invitation for a wallet to show a card. The caller sends the
+    /// request with [`Agent::send_on`] once a wallet connected, and calls
+    /// [`Agent::close`] when done.
+    pub async fn invite_card(&self, goal: &str) -> Result<CardPending> {
+        // The CA never sends to an address that a wallet gives, and an ordinary
+        // wallet would only ping over HTTP. So this DID has just the
+        // WebSocket: the wallet has to open it, and gets the request there.
+        let socket = format!("{}/didcomm/ws", self.origin.replacen("http", "ws", 1));
+        let own = self.didcomm.create_did_with_service(Some(&socket)).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let message = json!({
+            "typ": "application/didcomm-plain+json",
+            "type": "https://didcomm.org/out-of-band/2.0/invitation",
+            "id": id,
+            "from": own.did,
+            "body": {
+                "accept": ["didcomm/v2"],
+                "goal": goal,
+                "goal_code": GOAL_CODE_REQUEST_PROOF
+            }
+        });
+        let oob = B64URL.encode(message.to_string());
+        let invitation = Invitation {
+            id,
+            did: own.did,
+            reusable: false,
+            used: false,
+            goal: Some(goal.to_string()),
+            url: format!("{}/oob?_oob={oob}", self.origin),
+            created_at: now_secs().unsigned_abs(),
+        };
+        self.didcomm.storage().insert(invitation.clone()).await?;
+        let (inbox, connected) = {
+            let (tx, inbox) = mpsc::unbounded_channel();
+            let (told, connected) = oneshot::channel();
+            let waiting = Enrollment {
+                purpose: Purpose::Card(Some(told)),
+                our_did: invitation.did.clone(),
+                connection: None,
+                inbox: tx,
+                receipts: BTreeMap::new(),
+                // A stop doesn't wait for it: nothing is lost
+                settled: true,
+            };
+            let mut running = self.enrollments.running.lock().unwrap();
+            running.insert(invitation.id.clone(), waiting);
+            (inbox, connected)
+        };
+        Ok(CardPending {
+            invitation,
+            connected,
+            inbox,
+        })
+    }
+
     /// The invitations that were open when the CA stopped, for the caller to
     /// run as those of [`Agent::invite`]. Call it once, before serving.
     pub async fn restore(&self, now: i64) -> Result<Vec<Pending>> {
@@ -317,6 +430,7 @@ impl Agent {
         self.enrollments.running.lock().unwrap().insert(
             open.invitation.id.clone(),
             Enrollment {
+                purpose: Purpose::Enroll,
                 our_did: open.invitation.did.clone(),
                 connection: None,
                 inbox: tx,
@@ -397,6 +511,7 @@ impl Agent {
         self.enrollments.running.lock().unwrap().insert(
             invitation.id.clone(),
             Enrollment {
+                purpose: Purpose::Enroll,
                 our_did: invitation.did.clone(),
                 connection: Some(exchange.connection.id.clone()),
                 inbox: tx,

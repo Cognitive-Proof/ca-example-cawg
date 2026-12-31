@@ -8,6 +8,7 @@
 //! enroll-wallet enroll --invitation <url> --offer <url> [--key …]   (a certificate with your name)
 //! enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
 //! enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+//! enroll-wallet present --invitation <url> --card <file>   (your AUTRA membership card, as JSON)
 //! enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]   (prints a did.json listing the key)
 //! ```
 //!
@@ -20,7 +21,7 @@ use std::{collections::HashMap, io::Write as _, path::PathBuf};
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
 use ca_example_cawg::{
-    didcomm::{signing::PublicKey, web},
+    didcomm::{client::WalletClient, signing::PublicKey, web},
     offer::{Offer, Planned},
     protocol::{Method, Profile},
     wallet::{self, CodeRequest, EnrollRequest, KeyType, Prompt},
@@ -215,6 +216,20 @@ async fn main() -> Result<()> {
             .await?;
             println!("✓ Certificate {serial} revoked");
         }
+        "present" => {
+            let card = std::fs::read(need("card")?)?;
+            let invitation = need("invitation")?;
+            let to = goal_of(&invitation)?;
+            println!("{to}");
+            println!(
+                "  The CA will see everything on the card: both your names and the photo too."
+            );
+            if !confirm("Do you want to show it?").await? {
+                bail!("nothing was sent");
+            }
+            wallet::present_card(&invitation, &serde_json::from_slice(&card)?).await?;
+            println!("✓ The card was accepted. Go on with the page.");
+        }
         "did-doc" => {
             let key = wallet::load_or_create_key(&PathBuf::from(need("key")?), key_type)?;
             let origin = need("origin")?;
@@ -240,6 +255,12 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// What an invitation says that it is for.
+fn goal_of(invitation: &str) -> Result<String> {
+    let invitation = WalletClient::new().accept(invitation)?.invitation;
+    Ok(invitation.goal.unwrap_or_else(|| "Show a card".into()))
+}
+
 fn show_offer(offer: &Offer) {
     let m = &offer.manifest;
     let ca = web::shown_host(&m.ca);
@@ -247,7 +268,13 @@ fn show_offer(offer: &Offer) {
     if m.test {
         println!("  TEST: this isn't a real certificate authority's certificate.");
     }
-    if offer.is_professional() {
+    if offer.is_sponsor() {
+        println!(
+            "  Public:   the name the public knows you by, and the organization you belong to"
+        );
+        println!("  Private:  your legal name, your ID, your membership card, and how you were");
+        println!("            checked. You aren't anonymous: the CA knows who you are.");
+    } else if offer.is_professional() {
         println!("  Public:   the name the public knows you by, such as a stage name");
         println!("  Private:  your legal name, the rest of your ID, and how you were checked");
         println!("            You aren't anonymous: the CA knows who you are. The end date can");
@@ -258,8 +285,13 @@ fn show_offer(offer: &Offer) {
     }
     println!("  Records:  {}", m.records.summary);
     println!(
-        "  Lasts:    {} days, or until your ID expires",
-        m.certificate.max_days
+        "  Lasts:    {} days, or until {} expires",
+        m.certificate.max_days,
+        if offer.is_sponsor() {
+            "your ID or membership card"
+        } else {
+            "your ID"
+        }
     );
 }
 
@@ -285,6 +317,7 @@ fn usage() -> ! {
   enroll-wallet enroll --invitation <url> --offer <url> [--key …]
   enroll-wallet renew  --invitation <url> --email <email> --serial <serial> --old-key <pem> [--key <new pem>]
   enroll-wallet revoke --invitation <url> --serial <serial> --key <pem> [--reason keyCompromise]
+  enroll-wallet present --invitation <url> --card <file>
   enroll-wallet did-doc --key <pem> --origin <https://service> [--key-type p256]"
     );
     std::process::exit(2)

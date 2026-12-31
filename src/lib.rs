@@ -9,9 +9,11 @@
 //! - [`enroll`]: the CA's side of the protocol
 //! - [`offer`]: enrollment manifests, and what follows from one
 //! - [`person`]: the offer for a verified person, with simulated checks
+//! - [`autra`]: the membership card that AUTRA's members show
 //! - [`wallet`]: the applicant's side, used by `enroll-wallet` and the tests
 //! - [`http`]: the website API, DIDComm endpoints and the React front end
 
+pub mod autra;
 pub mod ca;
 pub mod didcomm;
 pub mod enroll;

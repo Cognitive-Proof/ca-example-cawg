@@ -53,12 +53,25 @@ export type Offer = {
   page: string;
   /** Shows a stage name or pen name instead of the name on the ID. */
   professional: boolean;
+  /** For members of AUTRA: shows their professional name and AUTRA. */
+  member: boolean;
+};
+
+/** What the CA records of an AUTRA membership card. */
+export type MembershipCard = {
+  organization: { name: string; identifier: string };
+  membership_number: string;
+  professional_name: string;
+  given_name: string;
+  family_name: string;
+  /** Unix time. */
+  expires: number;
 };
 
 export type Enrollment = {
   id: string;
   email: string;
-  step: "verify" | "document" | "name" | "presence" | "failed" | "connect" | "confirm" | "issuing" | "issued";
+  step: "verify" | "card" | "document" | "name" | "presence" | "failed" | "connect" | "confirm" | "issuing" | "issued";
   verified: boolean;
   code_live: boolean;
   invitation_expires: number;
@@ -77,6 +90,10 @@ export type Enrollment = {
     professional: boolean;
     professional_name: ProfessionalName | null;
     names: { id: string; name: string; evidence: string }[];
+    member: boolean;
+    card: MembershipCard | null;
+    /** `waiting` for a wallet with the card, or `asked` once one connected. */
+    card_request: "waiting" | "asked" | null;
   } | null;
 };
 
@@ -122,6 +139,7 @@ export const api = {
   confirm: (id: string, fingerprint: string) => call("POST", `/api/enrollments/${id}/confirm`, { fingerprint }),
   revoke: (id: string) => call("POST", `/api/enrollments/${id}/revoke`, {}),
   createPerson: (offer: string) => call<{ id: string }>("POST", "/api/persons", { offer }),
+  cardInvitation: (id: string) => call<Invitation>("POST", `/api/enrollments/${id}/card`, {}),
   checkDocument: (id: string, specimen: string) => call("POST", `/api/enrollments/${id}/document`, { specimen }),
   checkName: (id: string, check: { specimen: string; method: string; linked: boolean }) => call("POST", `/api/enrollments/${id}/name`, check),
   checkPresence: (id: string, check: { method: string; face_consent: boolean; values_confirmed: boolean; matches: boolean }) =>

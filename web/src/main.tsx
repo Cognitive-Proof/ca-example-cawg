@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client";
 const path = location.pathname.replace(/\/+$/, "") || "/";
 const enrollId = path.match(/^\/enroll\/([\w-]+)$/)?.[1];
 const personId = path.match(/^\/person\/([0-9a-f-]{36})$/)?.[1];
-const FLOW = ["/did", "/person", "/person/professional-name", "/person/practices", "/enroll", "/wallet", "/certificates", "/outbox", "/oob"];
+const FLOW = ["/did", "/person", "/person/professional-name", "/person/autra", "/person/practices", "/enroll", "/wallet", "/certificates", "/outbox", "/oob"];
 
 async function page(): Promise<ReactNode> {
   if (!enrollId && !personId && !FLOW.includes(path)) {
@@ -25,7 +25,7 @@ async function page(): Promise<ReactNode> {
   if (personId || path.startsWith("/person")) {
     const person = await import("./Person");
     if (personId) return <person.PersonPage id={personId} />;
-    return path === "/person/practices" ? <person.PracticesPage /> : <person.PersonStart professional={path !== "/person"} />;
+    return path === "/person/practices" ? <person.PracticesPage /> : <person.PersonStart kind={path === "/person/autra" ? "member" : path === "/person" ? "legal" : "professional"} />;
   }
   if (path === "/did") {
     const { DidPage } = await import("./Did");

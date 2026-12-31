@@ -113,6 +113,8 @@ pub fn leaf_info(der: &[u8]) -> Result<LeafInfo> {
                     oid => match oid.to_id_string() {
                         // The parser has no constant for it
                         id if id == "2.5.4.65" => "pseudonym".into(),
+                        id if id == "2.5.4.10" => "organizationName".into(),
+                        id if id == "2.5.4.97" => "organizationIdentifier".into(),
                         id => id,
                     },
                 };

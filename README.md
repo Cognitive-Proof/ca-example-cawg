@@ -20,7 +20,7 @@ when given a key; without one, codes are kept at `/outbox`.
 | **Web enrollment** (`/enroll`) | Verify your email with a code, connect your wallet with the single-use invitation the page shows, confirm on the page that the key fingerprint matches your wallet, and the certificate arrives in the wallet. Proofing method `enrollment`. |
 | **From your wallet** (`/wallet`) | A public invitation. A person's wallet gets an emailed code to type in (`email-code`), a service's agent gets certified for the key its `did:web` lists (`did-web`), and any wallet can renew or revoke. |
 | **A DID** (`/did`) | A person's certificate that names their DID instead of an email. The CA checks that the DID lists the key. |
-| **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). `/person/professional-name` gives one with a [stage name or pen name](#a-professional-name-simulated). |
+| **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). `/person/professional-name` gives one with a [stage name or pen name](#a-professional-name-simulated), and `/person/autra` one with a professional name and [AUTRA](#an-autra-member-simulated). |
 | **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
 | **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
 | **Subscriber agreement** | A person accepts it on the page before they get an email or DID certificate, and the CA records its version, digest and time. The text is at `/agreement.txt`. The simulated offers have their own, which the wallet's signed approval accepts. |
@@ -37,6 +37,7 @@ Certificate policies (UUID-based `2.25` OIDs, so they need no registration):
 | did:web (agents) | `2.25.111539598291638641373769653813166272438` |
 | Verified person, simulated checks | `2.25.237087004300041070492703855713898406060` |
 | Professional name, simulated checks | `2.25.324397068504050875702893147184201921135` |
+| AUTRA member, simulated checks | `2.25.331629477293032862063816396355938335693` |
 
 A person's certificate also has the policy of its **test level of assurance**. CAWG hasn't assigned identifiers for its levels, so these are this CA's own
 and mean nothing elsewhere. A service's certificate has none.
@@ -44,7 +45,7 @@ and mean nothing elsewhere. A service's certificate has none.
 | Level | The certificate names | The CA checked | OID |
 |---|---|---|---|
 | LOA1 | One of an email or a DID | Control of it, and not who the person is | `2.25.85277637488476816084708512485454571906` |
-| LOA2 | A person's full, given and family name, or their [professional name](#a-professional-name-simulated) | A photo ID and the person's presence, and for a professional name also that it's theirs, all simulated | `2.25.122524257058307336574232866780391933376` |
+| LOA2 | A person's full, given and family name, or their [professional name](#a-professional-name-simulated), also with [AUTRA](#an-autra-member-simulated) | A photo ID and the person's presence, and for a professional name also that it's theirs, all simulated. For an AUTRA member, the name is from a card whose signature is really checked | `2.25.122524257058307336574232866780391933376` |
 
 A renewal keeps the policy of the certificate it renews, and renewal without new proofing stops
 two years after the identity was last proofed.
@@ -70,7 +71,8 @@ DID keys and `data/state.json`.
 | `CA_CERT`, `CA_KEY` | | PEM files of an existing root to issue under, e.g. did-com-o-tron's `pki/cawg-root.pem` and `pki/cawg-root.key`, so its sign-off flow accepts the certificates. The root needs `cRLSign` and must allow an intermediate. It signs only the intermediate, made in `DATA_DIR/pki`, and `/root.crl`. |
 | `WEB_DIST` | `./web/dist` | The built front end. |
 | `RESEND_API_KEY` | | Send email through Resend. Without it no email is sent and every message is shown at `/outbox`. With it, `/outbox` is off, so nobody can read another person's code. |
-| `SIMULATED_PERSON` | | `1` turns on the [verified person](#a-verified-person-simulated) and [professional name](#a-professional-name-simulated) offers. For testing only. |
+| `SIMULATED_PERSON` | | `1` turns on the [verified person](#a-verified-person-simulated) and [professional name](#a-professional-name-simulated) offers, and the one for [AUTRA members](#an-autra-member-simulated). For testing only. |
+| `AUTRA_DID` | `did:web:autra.utopia-world.dev` | Whose membership cards count for the offer to AUTRA members. For an AUTRA on this machine, `did:web:localhost%3A4100`. |
 | `EMAIL_FROM` | `NotSSL Example <onboarding@resend.dev>` | The sender for Resend. Its domain must be verified in your Resend account. |
 
 For live front-end editing, run `npm run dev` in `web/` (port 4014; the API and DIDComm are
@@ -194,6 +196,38 @@ The checks are those above, with one more between the ID and the presence check.
 
 Use a separate key for each name, which this CA requires anyway. The person isn't anonymous: the CA knows who they are, and an end date that comes from the ID shows when it expires.
 
+## An AUTRA member (simulated)
+
+`SIMULATED_PERSON=1` also turns on `/person/autra`, for members of [AUTRA](https://autra.utopia-world.dev), Utopia World's made-up performers' union. The certificate
+shows the professional name and AUTRA, for example "Jane Sterling, AUTRA". The offer is `/offers/autra-member`.
+
+1. **Card, really checked.** The page shows an invitation, and the CA asks the wallet for the AUTRA membership card (Present Proof 2.0, Presentation Exchange, JSON-LD). It checks
+   AUTRA's signature against its `did:web`, the dates, and that the member is active and in good standing. The professional name comes from the card, so nobody types one.
+2. **ID and presence, simulated**, as above. The ID has to show the legal name on the card.
+
+| In the certificate | |
+|---|---|
+| `CN` and `pseudonym` | The professional name |
+| `O` and `organizationIdentifier` | `AUTRA` and `NTRXU-TEST-AUTRA`, a made-up number |
+| End | With the card, the ID or after 365 days, whichever is first |
+
+What is pretended, besides the ID:
+
+- **Membership counts as AUTRA's permission** for the certificate. The certificate policy would need a permission of its own.
+- **AUTRA approves everybody**, under any name they enter. So a certificate can carry the name of somebody who has nothing to do with it. That's why it's a test only.
+- **The CA doesn't learn when a membership ends.** The member has to revoke the certificate.
+
+The CA sees the whole card, and keeps the names, the member number and the end date, but not the photo. The card isn't bound to a key, so whoever has a copy could show it.
+
+The CA never connects to an address that a wallet gives. So the invitation for the card only has its WebSocket, which the wallet has to open and keep open until the card is accepted.
+A restart ends the request, and the page offers a new one.
+
+With the test wallet and a card in a file:
+
+```bash
+cargo run --bin enroll-wallet -- present --invitation '<url>' --card card.json
+```
+
 ## Layout
 
 | Path | |
@@ -202,6 +236,7 @@ Use a separate key for each name, which this CA requires anyway. The person isn'
 | `src/enroll.rs` | The CA's side: one task per invitation runs `request` → `challenge` → `response` → (`status`) → `issue` → `ack`, or `revoke`. Also the web enrollment. |
 | `src/offer.rs` | Reading an offer, and checking a preview and a certificate against it. The CA and the wallet both use it. |
 | `src/person.rs` | The offers for a verified person and a professional name, the specimens and the simulated checks. |
+| `src/autra.rs` | Asking a wallet for the AUTRA membership card, and checking it. `src/autra-membership-v1.jsonld` is a copy of the card's JSON-LD context. |
 | `src/wallet.rs` | The applicant's side, used by `enroll-wallet` and the tests: CSR, proofs, chain checks. |
 | `src/ca.rs`, `src/x509.rs` | Root, leaf issuance, certificate policies and the CRL (rcgen); CSR, leaf and chain checks (x509-parser). |
 | `src/http.rs` | JSON API, DIDComm HTTP and WebSocket endpoints, public CA files, the front end. |
@@ -228,7 +263,8 @@ The end-to-end tests cover:
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
 - a person's DID, as `did:key` and `did:web`, one that doesn't list the key or can't be read, and its renewal;
-- a professional name: the names and proofs that are refused, and the legal name staying out of everything public
+- a professional name: the names and proofs that are refused, and the legal name staying out of everything public;
+- an AUTRA member: the name and AUTRA from the card, cards that are refused, an ID that isn't the member's, a restart, and a wallet that would only ping over HTTP;
 - a verified person: the exact certificate that was approved, its end with the ID, failed and missing checks, another browser, a wrong or missing approval,
   a request for another offer, a restart, and the offer being off by default;
 - the DID document and Discover Features;
@@ -239,7 +275,7 @@ The end-to-end tests cover:
 
 ## Not implemented
 
-- The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange).
+- The `presentation` proofing method (a verifiable credential in a nested Present Proof exchange). The AUTRA card is asked for before the enrollment, on a connection of its own.
 - An offline root. This CA keeps the root key at hand to sign `/root.crl`.
 - P-256 keys for people (`participant`). Only agents can have them.
 - OCSP. Revocation is CRL only.

@@ -57,7 +57,8 @@ function OtherWays({ offered }: { offered: boolean }) {
       The email becomes public in everything you sign. Rather not? <a href="/did">Use a DID</a>
       {offered && (
         <>
-          , or <a href="/person">your name from a photo ID</a> or <a href="/person/professional-name">a stage name</a> (both simulated)
+          , or <a href="/person">your name from a photo ID</a>, <a href="/person/professional-name">a stage name</a> or{" "}
+          <a href="/person/autra">your AUTRA membership</a> (all simulated)
         </>
       )}
       .

@@ -5,7 +5,9 @@
 //! The CA and the wallet both read a manifest with this. It covers the part
 //! this example needs: an individual's certificate, on one government photo
 //! ID that the CA checks on its web page, with the name on the ID or a
-//! professional name. Anything else is refused, never ignored.
+//! professional name; and a sponsor's certificate, with a professional name and
+//! an organization, after a check of the CA's own. Anything else is refused,
+//! never ignored.
 
 use std::collections::BTreeMap;
 
@@ -27,10 +29,14 @@ pub const MANIFEST: &str = "https://cawg.io/protocols/cawg-cert-enroll/manifest/
 pub const PHOTO_ID: &str = "photo-id";
 /// The largest manifest a wallet reads.
 const MANIFEST_SIZE: usize = 256 * 1024;
+const INDIVIDUAL: &str = "individual";
+const SPONSOR: &str = "sponsor";
 const COMMON_NAME: &str = "commonName";
 const GIVEN_NAME: &str = "givenName";
 const SURNAME: &str = "surname";
 const PSEUDONYM: &str = "pseudonym";
+const ORGANIZATION_NAME: &str = "organizationName";
+const ORGANIZATION_IDENTIFIER: &str = "organizationIdentifier";
 const DAY: i64 = 24 * 60 * 60;
 /// How far the clocks of the CA and the wallet may differ.
 const CLOCK_SKEW: i64 = 60;
@@ -49,8 +55,9 @@ pub struct OfferRef {
 pub struct Offer {
     pub reference: OfferRef,
     pub manifest: Manifest,
-    /// The query id of the photo ID, which the challenge's `page` names.
-    pub document: String,
+    /// The query id of the photo ID, which the challenge's `page` names. None
+    /// when the CA makes a check of its own.
+    pub document: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,11 +76,12 @@ pub struct Manifest {
     pub practice_statement: String,
     pub certificate: Terms,
     proofing: String,
-    pub page: String,
+    pub page: Option<String>,
+    #[serde(default)]
     pub presence: Vec<String>,
-    query: Query,
-    evidence: BTreeMap<String, Evidence>,
-    same_person: String,
+    query: Option<Query>,
+    evidence: Option<BTreeMap<String, Evidence>>,
+    same_person: Option<String>,
     /// How the CA checks a professional name, if the certificate shows one
     /// instead of the name on the ID.
     pub professional_name: Option<ProfessionalNames>,
@@ -153,13 +161,15 @@ struct Field {
     sources: Vec<Source>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Source {
     credential: Option<String>,
     path: Option<Vec<String>>,
     paths: Option<Vec<Vec<String>>>,
     professional_name: Option<bool>,
+    /// What the CA verified itself.
+    record: Option<bool>,
 }
 
 /// The checks of a professional name. An organization's records
@@ -240,12 +250,9 @@ impl Offer {
 
     /// The document types and the jurisdictions the CA accepts.
     pub fn accepts(&self, document_type: &str, jurisdiction: &str) -> bool {
-        let types = &self.manifest.query.credentials[0].meta.document_types;
-        types.iter().any(|t| t == document_type)
-            && self.manifest.evidence[&self.document]
-                .issuers
-                .iter()
-                .any(|i| i.jurisdiction == jurisdiction)
+        let mut evidence = self.manifest.evidence.iter().flat_map(BTreeMap::values);
+        self.document_types().iter().any(|t| t == document_type)
+            && evidence.any(|e| e.issuers.iter().any(|i| i.jurisdiction == jurisdiction))
     }
 
     /// Whether the certificate shows a professional name instead of the name
@@ -254,17 +261,26 @@ impl Offer {
         self.manifest.professional_name.is_some()
     }
 
+    /// Whether the certificate shows an organization that sponsors it.
+    pub fn is_sponsor(&self) -> bool {
+        self.manifest.certificate.kind == SPONSOR
+    }
+
+    /// None when the CA makes a check of its own.
     pub fn document_types(&self) -> &[String] {
-        &self.manifest.query.credentials[0].meta.document_types
+        let query = self.manifest.query.as_ref();
+        query.map_or(&[], |q| &q.credentials[0].meta.document_types)
     }
 }
 
 impl Manifest {
-    /// The rules that hold between members. Returns the photo ID's query id.
-    fn check(&self) -> Result<String> {
+    /// The rules that hold between members. Returns the photo ID's query id,
+    /// if there is one.
+    fn check(&self) -> Result<Option<String>> {
         ensure!(self.manifest == MANIFEST, "another manifest format");
         let host = web::origin_of(&self.ca).ok_or_else(|| anyhow!("ca isn't a did:web"))?;
-        for (name, url) in [("id", &self.id), ("page", &self.page)] {
+        let page = self.page.iter().map(|page| ("page", page));
+        for (name, url) in page.chain([("id", &self.id)]) {
             ensure!(
                 url.starts_with(&format!("{host}/")),
                 "{name} isn't on the CA's host"
@@ -276,7 +292,6 @@ impl Manifest {
         );
 
         let terms = &self.certificate;
-        ensure!(terms.kind == "individual", "a {} certificate", terms.kind);
         ensure!(
             !terms.eku.is_empty() && !terms.eku.iter().any(|e| e == x509::EKU_EMAIL_PROTECTION),
             "its extended key usages"
@@ -287,15 +302,84 @@ impl Manifest {
         let (Choice::Never | Choice::Optional, Choice::Never | Choice::Optional) =
             (terms.email, terms.did);
 
-        ensure!(self.proofing == "credentials", "its proofing");
-        ensure!(self.same_person == "holder-key", "same_person");
+        if let Some(names) = &self.professional_name {
+            // An organization's records would need its credential
+            ensure!(
+                !names.methods.is_empty()
+                    && names
+                        .methods
+                        .iter()
+                        .all(|m| m == "confirmation" || m == "account"),
+                "how it checks the professional name"
+            );
+            ensure!(
+                names.source.starts_with(&format!("{host}/")),
+                "the rules for professional names aren't on the CA's host"
+            );
+        }
+        match (self.proofing.as_str(), terms.kind.as_str()) {
+            ("credentials", INDIVIDUAL) => self.check_individual().map(Some),
+            ("ca-check", SPONSOR) => self.check_sponsor().map(|()| None),
+            (proofing, kind) => bail!("{proofing} for a {kind} certificate"),
+        }
+    }
+
+    /// The CA's own check of a person and of the organization that sponsors
+    /// the certificate. There is nothing to ask a wallet for, so nothing may
+    /// say what would be asked.
+    fn check_sponsor(&self) -> Result<()> {
+        ensure!(
+            self.page.is_none()
+                && self.presence.is_empty()
+                && self.query.is_none()
+                && self.evidence.is_none()
+                && self.same_person.is_none(),
+            "it asks for credentials, but the CA makes its own check"
+        );
+        ensure!(
+            self.professional_name.is_some(),
+            "it has no professional name"
+        );
+        let record = Source {
+            record: Some(true),
+            ..Source::default()
+        };
+        let expected = [
+            COMMON_NAME,
+            PSEUDONYM,
+            ORGANIZATION_NAME,
+            ORGANIZATION_IDENTIFIER,
+        ];
+        self.check_fields(expected.map(|kind| (kind, record.clone())).into())
+    }
+
+    fn check_fields(&self, expected: Vec<(&str, Source)>) -> Result<()> {
+        ensure!(self.fields.len() == expected.len(), "its fields");
+        for (field, (kind, source)) in self.fields.iter().zip(expected) {
+            ensure!(
+                field.kind == kind && field.sources == [source],
+                "its field {}",
+                field.kind
+            );
+        }
+        Ok(())
+    }
+
+    /// A photo ID, checked on the CA's page.
+    fn check_individual(&self) -> Result<String> {
+        ensure!(self.page.is_some(), "it has no page");
+        ensure!(
+            self.same_person.as_deref() == Some("holder-key"),
+            "same_person"
+        );
         ensure!(
             self.presence.iter().any(|p| p == "agent")
                 && self.presence.iter().all(|p| p == "agent" || p == "face"),
             "its presence check"
         );
-        let [document] = self.query.credentials.as_slice() else {
-            bail!("more than one credential");
+        let credentials = self.query.as_ref().map_or(&[][..], |q| &q.credentials);
+        let [document] = credentials else {
+            bail!("it doesn't ask for one credential");
         };
         ensure!(document.format == PHOTO_ID, "a {}", document.format);
         const TYPES: [&str; 4] = [
@@ -344,8 +428,8 @@ impl Manifest {
             );
         }
 
-        let evidence = self.evidence.get(&document.id);
-        let evidence = evidence.filter(|_| self.evidence.len() == 1);
+        let evidence = self.evidence.as_ref().filter(|all| all.len() == 1);
+        let evidence = evidence.and_then(|all| all.get(&document.id));
         let evidence = evidence.ok_or_else(|| anyhow!("evidence isn't the query's"))?;
         ensure!(evidence.kind == "identity", "evidence of {}", evidence.kind);
         ensure!(
@@ -361,33 +445,19 @@ impl Manifest {
             credential: Some(document.id.clone()),
             path,
             paths,
-            professional_name: None,
+            ..Source::default()
         };
         let (given, family) = (
             vec!["given_name".to_string()],
             vec!["family_name".to_string()],
         );
-        let expected = if let Some(names) = &self.professional_name {
-            ensure!(
-                !names.methods.is_empty()
-                    && names
-                        .methods
-                        .iter()
-                        .all(|m| m == "confirmation" || m == "account"),
-                "how it checks the professional name"
-            );
-            ensure!(
-                names.source.starts_with(&format!("{host}/")),
-                "the rules for professional names aren't on the CA's host"
-            );
+        let expected = if self.professional_name.is_some() {
             // The legal name is in none of them
             [COMMON_NAME, PSEUDONYM]
                 .map(|kind| {
                     let source = Source {
-                        credential: None,
-                        path: None,
-                        paths: None,
                         professional_name: Some(true),
+                        ..Source::default()
                     };
                     (kind, source)
                 })
@@ -402,14 +472,7 @@ impl Manifest {
                 (SURNAME, id(Some(family), None)),
             ]
         };
-        ensure!(self.fields.len() == expected.len(), "its fields");
-        for (field, (kind, source)) in self.fields.iter().zip(expected) {
-            ensure!(
-                field.kind == kind && field.sources == [source],
-                "its field {}",
-                field.kind
-            );
-        }
+        self.check_fields(expected)?;
         Ok(document.id.clone())
     }
 }
@@ -482,6 +545,11 @@ impl Planned {
         }
     }
 
+    /// The organization that sponsors the certificate.
+    pub fn organization(&self) -> Option<&str> {
+        Some(self.value(ORGANIZATION_NAME)).filter(|name| !name.is_empty())
+    }
+
     /// The person's full name, or their professional name.
     pub fn name(&self) -> &str {
         self.value(COMMON_NAME)
@@ -549,7 +617,7 @@ impl Planned {
 
 /// The wallet's check of a preview's body and the agreement attached to it.
 /// The name comes from a document that only the CA saw, or from its check of
-/// a professional name, so the person has to check that.
+/// a professional name or an organization, so the person has to check that.
 pub fn check_preview(offer: &Offer, body: &Value, agreement: &[u8], now: i64) -> Result<Preview> {
     let preview: Preview = serde_json::from_value(body.clone())?;
     ensure!(preview.offer == offer.reference, "it is for another offer");
@@ -563,7 +631,13 @@ pub fn check_preview(offer: &Offer, body: &Value, agreement: &[u8], now: i64) ->
     let planned = &preview.certificate;
     let (from, until) = planned.validity()?;
     // The comparison below then also checks that the common name agrees
-    let names = if offer.is_professional() {
+    let names = if offer.is_sponsor() {
+        let organization = Organization::new(
+            planned.value(ORGANIZATION_NAME),
+            planned.value(ORGANIZATION_IDENTIFIER),
+        )?;
+        Names::member(planned.value(PSEUDONYM), &organization)?
+    } else if offer.is_professional() {
         Names::professional(planned.value(PSEUDONYM))?
     } else {
         Names::new(planned.value(GIVEN_NAME), planned.value(SURNAME))?
@@ -598,6 +672,33 @@ pub enum Names {
     Legal { given: String, family: String },
     /// The name that the public knows them by.
     Professional(String),
+    /// That name, and the organization that they are a member of.
+    Member {
+        name: String,
+        organization: Organization,
+    },
+}
+
+/// An organization, as it is certified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Organization {
+    pub name: String,
+    /// Its registered identifier.
+    pub identifier: String,
+}
+
+impl Organization {
+    pub fn new(name: &str, identifier: &str) -> Result<Self> {
+        let organization = Self {
+            name: normal(name)?,
+            identifier: normal(identifier)?,
+        };
+        ensure!(
+            organization.name.chars().count() <= 64 && organization.identifier.len() <= 128,
+            "the organization's name or identifier is too long"
+        );
+        Ok(organization)
+    }
 }
 
 impl Names {
@@ -613,6 +714,14 @@ impl Names {
         Self::Professional(normal(name)?).checked()
     }
 
+    pub fn member(name: &str, organization: &Organization) -> Result<Self> {
+        Self::Member {
+            name: normal(name)?,
+            organization: Organization::new(&organization.name, &organization.identifier)?,
+        }
+        .checked()
+    }
+
     /// The limit of commonName, which is below that of the other
     /// attributes. A longer name is never cut short.
     fn checked(self) -> Result<Self> {
@@ -624,7 +733,7 @@ impl Names {
     pub fn full(&self) -> String {
         match self {
             Self::Legal { given, family } => format!("{given} {family}"),
-            Self::Professional(name) => name.clone(),
+            Self::Professional(name) | Self::Member { name, .. } => name.clone(),
         }
     }
 
@@ -638,6 +747,11 @@ impl Names {
             }
             // Says that it isn't a legal name
             Self::Professional(name) => subject.push((PSEUDONYM, name.clone())),
+            Self::Member { name, organization } => {
+                subject.push((PSEUDONYM, name.clone()));
+                subject.push((ORGANIZATION_NAME, organization.name.clone()));
+                subject.push((ORGANIZATION_IDENTIFIER, organization.identifier.clone()));
+            }
         }
         let attribute = |(kind, value): (&str, String)| Attribute {
             kind: kind.into(),
@@ -889,6 +1003,60 @@ mod tests {
         // The legal name in full, under this offer
         assert!(check(&preview(&offer)).is_err());
         assert!(check_preview(&offer, &right, person::AGREEMENT, NOW).is_err());
+    }
+
+    #[test]
+    fn a_sponsors_offer_asks_for_nothing_and_shows_only_its_fields() {
+        let manifest = person::autra_manifest("https://ca.example", "did:web:ca.example");
+        let offer = parse(&manifest).unwrap();
+        assert!(offer.is_sponsor() && offer.document.is_none());
+        let individual = self::manifest();
+        type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+        let mut changes: Vec<Change> = vec![
+            Box::new(|m| m["proofing"] = json!("credentials")),
+            Box::new(|m| m["certificate"]["type"] = json!("individual")),
+            Box::new(|m| m["certificate"]["type"] = json!("organization")),
+            Box::new(|m| {
+                m.as_object_mut().unwrap().remove("professional_name");
+            }),
+            Box::new(|m| m["professional_name"]["methods"] = json!(["enterprise-ra"])),
+            Box::new(|m| m["professional_name"]["source"] = json!("https://other.example/")),
+            Box::new(|m| m["fields"][0]["type"] = json!("title")),
+            Box::new(|m| m["fields"][0]["sources"] = json!([{ "professional_name": true }])),
+            Box::new(|m| m["fields"][2]["sources"] = json!([{ "record": false }])),
+            Box::new(|m| {
+                m["fields"].as_array_mut().unwrap().pop();
+            }),
+            Box::new(|m| {
+                let surname = json!({ "type": "surname", "sources": [{ "record": true }] });
+                m["fields"].as_array_mut().unwrap().push(surname);
+            }),
+        ];
+        for asked in ["page", "presence", "query", "evidence", "same_person"] {
+            let value = individual[asked].clone();
+            changes.push(Box::new(move |m| m[asked] = value.clone()));
+        }
+        for (n, change) in changes.iter().enumerate() {
+            let mut changed = manifest.clone();
+            change(&mut changed);
+            assert_ne!(changed, manifest, "change {n} does nothing");
+            assert!(parse(&changed).is_err(), "change {n}");
+        }
+
+        let check = |body: &Value| check_preview(&offer, body, person::AUTRA_AGREEMENT, NOW);
+        let autra = Organization::new("AUTRA", "NTRXU-TEST-AUTRA").unwrap();
+        let right = preview_for(&offer, &Names::member("Jane Sterling", &autra).unwrap());
+        let planned = check(&right).unwrap().certificate;
+        assert_eq!(planned.name(), "Jane Sterling");
+        assert_eq!(planned.organization(), Some("AUTRA"));
+        for (n, value) in [(0, "Jane Smith"), (1, "Jane Smith"), (2, ""), (3, "")] {
+            let mut body = right.clone();
+            body["certificate"]["subject"][n]["value"] = json!(value);
+            assert!(check(&body).is_err(), "{n} {value}");
+        }
+        // Without the organization
+        let alone = Names::professional("Jane Sterling").unwrap();
+        assert!(check(&preview_for(&offer, &alone)).is_err());
     }
 
     #[test]

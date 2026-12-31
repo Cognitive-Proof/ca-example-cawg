@@ -41,6 +41,9 @@ pub struct Config {
     /// Offers certificates for a verified person, after simulated checks of
     /// made-up documents.
     pub simulated_person: bool,
+    /// The did:web that signs AUTRA's membership cards, `autra::DID` but for
+    /// tests.
+    pub autra: String,
 }
 
 type AppState = Arc<Service>;
@@ -73,7 +76,15 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         Service::ca_service(&[ca.root_fingerprint()], &origin, &offers),
         &config.data_dir,
     )?);
-    let service = Service::new(agent, ca, store, &origin, config.resend.clone(), offers);
+    let service = Service::new(
+        agent,
+        ca,
+        store,
+        &origin,
+        config.resend.clone(),
+        offers,
+        &config.autra,
+    );
     service.resume().await?;
 
     let index = config.web_dist.join("index.html");
@@ -90,6 +101,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         .route("/offers/{name}", get(offer_manifest))
         .route("/offers/{name}/agreement.txt", get(offer_agreement))
         .route("/api/persons", post(create_person))
+        .route("/api/enrollments/{id}/card", post(card_invitation))
         .route("/api/enrollments/{id}/document", post(check_document))
         .route("/api/enrollments/{id}/name", post(check_name))
         .route("/api/enrollments/{id}/presence", post(check_presence))
@@ -243,8 +255,10 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
             "max_days": o.manifest.certificate.max_days,
             "records": o.manifest.records.summary,
             "agreement": o.manifest.agreement.url,
-            "page": o.manifest.page,
+            "page": person::page(&svc.origin, o),
             "professional": o.is_professional(),
+            // A member of AUTRA's
+            "member": o.is_sponsor(),
         })).collect::<Vec<_>>(),
         "email": if svc.resend.is_some() { "resend" } else { "outbox" },
     }))
@@ -323,6 +337,15 @@ struct Specimen {
     specimen: String,
 }
 
+async fn card_invitation(
+    State(svc): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    allowed(&svc, &id, &headers)?;
+    Ok(Json(invitation_view(svc.invite_card(&id).await?)))
+}
+
 async fn check_document(
     State(svc): State<AppState>,
     Path(id): Path<String>,
@@ -381,6 +404,7 @@ async fn get_enrollment(
     } else if let Some(p) = e.person.as_ref().filter(|p| p.failed || !e.verified) {
         match &p.document {
             _ if p.failed => "failed",
+            _ if p.member && p.card.is_none() => "card",
             None => "document",
             Some(_) if !p.presence_due() => "name",
             Some(_) => "presence",
@@ -395,15 +419,22 @@ async fn get_enrollment(
         "connect"
     };
     let approved = cert.as_ref().and_then(|c| c.approved.as_ref());
-    let (document, professional) = match (approved, &e.person) {
-        (Some(a), _) => (Some(&a.evidence.document), a.evidence.name.as_ref()),
-        (None, Some(p)) => (p.document.as_ref(), p.name.as_ref()),
-        (None, None) => (None, None),
+    let (document, professional, card) = match (approved, &e.person) {
+        (Some(a), _) => {
+            let found = &a.evidence;
+            (
+                Some(&found.document),
+                found.name.as_ref(),
+                found.card.as_ref(),
+            )
+        }
+        (None, Some(p)) => (p.document.as_ref(), p.name.as_ref(), p.card.as_ref()),
+        (None, None) => (None, None, None),
     };
     // The one to certify, once it is known
     let name = document
         .filter(|_| step != "name")
-        .and_then(|d| person::names(d, professional).ok())
+        .and_then(|d| person::names(d, professional, card).ok())
         .map(|n| n.full());
     Ok(Json(json!({
         "id": e.id,
@@ -411,7 +442,7 @@ async fn get_enrollment(
             "document": document,
             "name": name,
             "specimens": if step == "document" {
-                let list = person::specimens(crate::now_secs());
+                let list = person::documents(p, crate::now_secs());
                 json!(list.iter().map(|(id, d)| json!({ "id": id, "document": d })).collect::<Vec<_>>())
             } else {
                 json!([])
@@ -420,6 +451,10 @@ async fn get_enrollment(
             "professional": p.professional,
             "offer": p.offer.id,
             "professional_name": professional,
+            "member": p.member,
+            "card": card,
+            // `waiting` for a wallet, or `asked` once one connected
+            "card_request": p.card_invitation.as_ref().map(|_| if p.card_asked { "asked" } else { "waiting" }),
             "names": if step == "name" {
                 let list = person::NAME_SPECIMENS.iter();
                 json!(list.map(|n| json!({ "id": n.id, "name": n.name, "evidence": n.evidence })).collect::<Vec<_>>())

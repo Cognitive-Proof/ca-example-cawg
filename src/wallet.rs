@@ -4,12 +4,20 @@
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use async_trait::async_trait;
-use owt_agent::protocols::problem_report;
-use owt_didcomm::{Attachment, Message};
+use owt_agent::protocols::{
+    problem_report, FORMAT_PEX_PRESENTATION, FORMAT_PEX_REQUEST, PRESENT_PROOF_ACK,
+    PRESENT_PROOF_PRESENTATION, PRESENT_PROOF_PROBLEM_REPORT, PRESENT_PROOF_REQUEST, TRUST_PING,
+};
+use owt_didcomm::{
+    did::{did_of, key::did_key_url},
+    Attachment, Ed25519KeyPair, Message,
+};
+use owt_vc::{pex, w3c};
 use rcgen::{CertificateParams, DistinguishedName, DnType, PublicKeyData, SignatureAlgorithm};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::{
+    autra,
     didcomm::{
         client::{WalletClient, WsSession},
         proof::{self, CA_PROOF, PRIOR_PROOF, PROOF},
@@ -119,6 +127,62 @@ pub fn csr_der(key: &dyn WalletKey, common_name: &str) -> Result<Vec<u8>> {
     dn.push(DnType::CommonName, common_name);
     params.distinguished_name = dn;
     Ok(params.serialize_request(&CsrKey::new(key))?.der().to_vec())
+}
+
+/// Shows an AUTRA membership card to whoever made the invitation, as Open
+/// Wallet does: with a key made for this once, since the card names none.
+/// Returns once they accepted it.
+pub async fn present_card(invitation_url: &str, card: &Value) -> Result<()> {
+    let client = WalletClient::new();
+    let inviter = client.accept(invitation_url)?;
+    let mut ws = client.connect(&inviter).await?;
+    // Any message connects. They answer with their request.
+    let hello = ws.message(TRUST_PING, json!({ "response_requested": false }), None);
+    ws.send(hello, &[]).await?;
+    let request = ws.recv_within(REPLY_SECS).await?;
+    let asked = autra::attached(&request, FORMAT_PEX_REQUEST);
+    let asked = asked.filter(|_| request.type_ == PRESENT_PROOF_REQUEST);
+    let asked = asked.ok_or_else(|| anyhow!("expected a request for a card"))?;
+    let option = |name: &str| asked["options"][name].as_str();
+    let challenge = option("challenge").ok_or_else(|| anyhow!("the request has no challenge"))?;
+    let definition = &asked["presentation_definition"];
+    let descriptor = &definition["input_descriptors"][0]["id"];
+    let (Some(definition), Some(descriptor)) = (definition["id"].as_str(), descriptor.as_str())
+    else {
+        bail!("the request doesn't say what it is for");
+    };
+
+    let key = Ed25519KeyPair::generate();
+    let signer = did_key_url(&key.public());
+    let submission = pex::submission(definition, &[(descriptor.to_string(), 0)]);
+    let shown = w3c::presentation(vec![card.clone()], did_of(&signer), Some(submission));
+    let now = now_secs().unsigned_abs();
+    let contexts = autra::contexts();
+    let shown = w3c::sign_presentation(
+        &shown,
+        &signer,
+        &key,
+        challenge,
+        option("domain"),
+        now,
+        &contexts,
+    )?;
+    let answer = ws.message(
+        PRESENT_PROOF_PRESENTATION,
+        json!({}),
+        Some(request.thread_id()),
+    );
+    let answer = autra::attach(answer, "presentation", FORMAT_PEX_PRESENTATION, shown);
+    ws.send(answer, &[]).await?;
+    let reply = ws.recv_within(REPLY_SECS).await?;
+    match reply.type_.as_str() {
+        PRESENT_PROOF_ACK => Ok(()),
+        PRESENT_PROOF_PROBLEM_REPORT => {
+            let why = reply.body["description"]["en"].as_str();
+            bail!("{}", why.unwrap_or("the card was refused"))
+        }
+        other => bail!("unexpected {other}"),
+    }
 }
 
 /// How long the wallet waits for the CA to answer a message.
@@ -342,8 +406,10 @@ fn check_offered(
     if *offered != json!(offer.reference) || ca_did != offer.manifest.ca {
         bail!("the CA answered with another offer");
     }
-    if *page != json!([offer.document]) || method != Method::Enrollment.as_str() {
-        bail!("the CA didn't check the document that the offer asks for");
+    // None when the CA makes a check of its own
+    let checked = offer.document.as_ref().map(|document| [document]);
+    if *page != json!(checked) || method != Method::Enrollment.as_str() {
+        bail!("the CA didn't make the checks that the offer asks for");
     }
     Ok(())
 }
