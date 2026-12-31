@@ -65,9 +65,7 @@ impl WalletClient {
 
     /// Opens a WebSocket to the inviter.
     pub async fn connect(&self, inviter: &Inviter) -> Result<WsSession> {
-        let (stream, _) = tokio_tungstenite::connect_async(&inviter.ws_endpoint)
-            .await
-            .with_context(|| format!("connect {}", inviter.ws_endpoint))?;
+        let stream = open(&inviter.ws_endpoint).await?;
         Ok(WsSession {
             client: self.clone(),
             inviter: inviter.clone(),
@@ -77,11 +75,23 @@ impl WalletClient {
     }
 }
 
+type Stream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open(endpoint: &str) -> Result<Stream> {
+    // Two of rustls's crypto providers are built in, and it panics on wss
+    // unless one is chosen. An error means that one was already.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let (stream, _) = tokio_tungstenite::connect_async(endpoint)
+        .await
+        .with_context(|| format!("connect {endpoint}"))?;
+    Ok(stream)
+}
+
 /// A WebSocket connection to the inviter.
 pub struct WsSession {
     client: WalletClient,
     inviter: Inviter,
-    stream: WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>,
+    stream: Stream,
     /// When the exchange ends, from its opening message.
     deadline: u64,
 }
@@ -164,5 +174,20 @@ impl WsSession {
 
     pub fn inviter(&self) -> &Inviter {
         &self.inviter
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nobody speaks TLS here, so it can't connect, but it mustn't panic.
+    #[tokio::test]
+    async fn wss_has_a_crypto_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let opened = open(&format!("wss://127.0.0.1:{port}")).await;
+        assert!(opened.is_err());
     }
 }
