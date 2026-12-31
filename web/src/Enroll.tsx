@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { api, date, sh, useOutbox, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
+import { api, date, useOutbox, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
 import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
@@ -160,7 +160,6 @@ function Verify({ e, onDone }: { e: Enrollment; onDone: () => void }) {
 
 function Connect({ e }: { e: Enrollment }) {
   const [invitation, setInvitation] = useState<Invitation | null>(null);
-  const [ca, setCa] = useState<CaInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const create = () =>
     api
@@ -169,12 +168,8 @@ function Connect({ e }: { e: Enrollment }) {
       .catch((err) => setError(String(err.message)));
   useEffect(() => {
     create();
-    api.ca().then(setCa);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [e.id]);
-  const command = invitation
-    ? `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${sh(invitation.url)} \\\n  --email ${e.email}${ca ? ` \\\n  --root ${ca.root_fingerprint}` : ""}`
-    : "";
   return (
     <div className="card">
       <h2>Connect your wallet</h2>
@@ -187,7 +182,7 @@ function Connect({ e }: { e: Enrollment }) {
         </div>
       )}
       {error && <div className="notice error">{error}</div>}
-      {invitation && <InvitationBox invitation={invitation} command={command} />}
+      {invitation && <InvitationBox invitation={invitation} />}
       <div className="actions">
         <button className="secondary" onClick={create}>
           New invitation

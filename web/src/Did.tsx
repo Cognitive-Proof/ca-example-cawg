@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, sh, type CaInfo, type Invitation } from "./api";
+import { api, type CaInfo, type Invitation } from "./api";
 import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox } from "./Flow";
 
@@ -14,9 +14,6 @@ export function DidPage() {
   useEffect(() => {
     api.ca().then(setCa, (e) => setError(String(e.message)));
   }, []);
-  const command = invitation
-    ? `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${sh(invitation.url)} \\\n  --did key${ca ? ` \\\n  --root ${ca.root_fingerprint}` : ""}`
-    : "";
   return (
     <FlowShell eyebrow="LOA1 (test)" title="Get a certificate for your DID">
       <div className="layout single">
@@ -48,10 +45,10 @@ export function DidPage() {
               <h2>Connect your wallet</h2>
               <p className="lead">Your wallet asks for a certificate that names its DID. There's nothing else to do on this page.</p>
               {error && <div className="notice error">{error}</div>}
-              <InvitationBox invitation={invitation} command={command} />
+              <InvitationBox invitation={invitation} />
               <p className="small muted" style={{ marginTop: 16 }}>
-                <code>--did key</code> uses the key itself as a <code>did:key</code>, which appears nowhere else. For a <code>did:web</code>, give that
-                instead. Its document must list the wallet's key under <code>assertionMethod</code>.
+                Your wallet can use its new key as a <code>did:key</code>, which appears nowhere else, or name your <code>did:web</code>. Then the DID's
+                document must list the wallet's key under <code>assertionMethod</code>.
               </p>
               <div className="actions">
                 <button className="secondary" onClick={create}>

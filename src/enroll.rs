@@ -1128,9 +1128,15 @@ impl Conn {
         let now = now_secs();
         let (method, renews) = match binding {
             Binding::Enrollment(id) => {
-                let ok = self.svc.enrollment(id).is_some_and(|e| {
+                let enrollment = self.svc.enrollment(id);
+                if enrollment.as_ref().is_some_and(|e| e.person.is_some()) {
+                    return refuse(
+                        problem::ENROLLMENT_NOT_FOUND,
+                        "this invitation is for one of this CA's offers, but the wallet asked for a certificate with an email: choose the offer in your wallet, or update the wallet if it shows no offers",
+                    );
+                }
+                let ok = enrollment.is_some_and(|e| {
                     e.verified
-                        && e.person.is_none()
                         && e.serial.is_none()
                         && e.invitation_id.as_deref() == Some(&self.invitation_id)
                         && msg.pthid.as_deref() == Some(&self.invitation_id)

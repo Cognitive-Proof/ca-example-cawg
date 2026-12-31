@@ -173,8 +173,3 @@ export function date(unix: number) {
 export function dateTime(unix: number) {
   return new Date(unix * 1000).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
-
-/** Shell quoting for the commands we show. */
-export function sh(s: string) {
-  return `'${s.replace(/'/g, `'\\''`)}'`;
-}
