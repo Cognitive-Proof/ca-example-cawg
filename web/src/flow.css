@@ -204,13 +204,12 @@ dialog.wallet-dialog iframe { flex: 1; border: 0; width: 100%; }
   .footer a { margin: 0 16px 0 0; }
 }
 
-/* Example CA additions: invitations, fingerprints, commands */
+/* Example CA additions: invitations, fingerprints */
 .invite { display: grid; grid-template-columns: 240px 1fr; gap: 24px; align-items: start; margin-top: 8px; }
 .qr { width: 240px; height: 240px; border: 1px solid var(--line); border-radius: 12px; background: #fff; padding: 6px; }
 .qr svg { width: 100%; height: 100%; display: block; }
 .copy-row { display: flex; gap: 8px; margin-top: 10px; }
 .copy-row input { font: 12.5px ui-monospace, Menlo, monospace; }
-pre.cmd { white-space: pre-wrap; word-break: break-all; background: var(--navy); color: #d9e4f5; border-radius: 10px; padding: 14px 16px; font: 12.5px/1.6 ui-monospace, Menlo, monospace; margin: 10px 0 0; }
 .fingerprint { font: 800 26px/1.5 ui-monospace, Menlo, monospace; letter-spacing: 0.04em; color: var(--navy); background: var(--blue-soft); border-radius: 14px; padding: 22px; text-align: center; margin: 18px 0; }
 .spinner { display: inline-block; width: 16px; height: 16px; border: 2px solid var(--line); border-top-color: var(--blue); border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: -3px; margin-right: 8px; }
 @keyframes spin { to { transform: rotate(360deg); } }

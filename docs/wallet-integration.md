@@ -249,7 +249,7 @@ All are `e.p.msg.cawg-cert-enroll.<x>` (the exchange ends), except a wrong email
 
 | `<x>` | Meaning |
 |---|---|
-| `enrollment-not-found` | The invitation is for another enrollment or another email, has expired, or (on a public invitation) the wallet offered only `enrollment`. |
+| `enrollment-not-found` | The invitation is for another enrollment or another email, has expired, or (on a public invitation) the wallet offered only `enrollment`. Also when the invitation is for an offer and the request has no `offer`. |
 | `invalid-csr`, `unsupported-key`, `key-binding` | The CSR is bad, the key isn't an Ed25519 did:key (or, for an agent, a P-256 one), or the CSR's key isn't `body.key`. |
 | `unsupported-profile` | Bad `profile`, or an identifier in the wrong form. |
 | `key-reused` | This key was certified before, for anyone. Use a new one. |

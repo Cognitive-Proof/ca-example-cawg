@@ -312,7 +312,7 @@ function Resources() {
 function Faq() {
   const faqs = [
     ["What is a CAWG certificate?", "An X.509 certificate that ties your verified email to an Ed25519 key. You use it to sign CAWG identity assertions (cawg.x509.cose) in C2PA manifests."],
-    ["Which wallet do I need?", "Any DIDComm v2 wallet that speaks CAWG Certificate Enrollment 1.0. To try it, use the enroll-wallet command-line wallet in this CA's repository."],
+    ["Which wallet do I need?", "Any DIDComm v2 wallet that speaks CAWG Certificate Enrollment 1.0. Open Wallet is one."],
     ["Why confirm a fingerprint?", "Anyone who sees your invitation's QR code could connect their own wallet. Confirming the key here means only the wallet you're holding gets the certificate."],
     ["Where do the emails go?", "This example doesn't send email. Codes are kept in Sent emails, linked at the bottom of every page."],
     ["Is this a real certificate authority?", "No. NotSSL Example issues under its own example root, or a CAWG test root if it's configured with one. Validators only trust it if you tell them to."],

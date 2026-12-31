@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, date, sh, type CaInfo, type Enrollment, type IdDocument, type Invitation, type ProfessionalName } from "./api";
+import { api, date, type CaInfo, type Enrollment, type IdDocument, type Invitation, type ProfessionalName } from "./api";
 import { Confirm, Issued } from "./Enroll";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
@@ -274,14 +274,13 @@ function ShowCard({ e, onDone }: { e: Enrollment; onDone: () => Promise<void> })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const request = e.person?.card_request;
-  const command = invitation ? `cargo run --bin enroll-wallet -- present \\\n  --invitation ${sh(invitation.url)} \\\n  --card card.json` : "";
   return (
     <div className="card">
       <h2>Show your AUTRA membership card</h2>
       <p className="lead">Your wallet asks before it shows the card. We take your professional name from it, and never ask you to type one.</p>
       <SimulatedMember />
       {(error ?? e.error) && !request && <div className="notice error">{error ?? e.error}</div>}
-      {request === "waiting" && invitation && <InvitationBox invitation={invitation} command={command} />}
+      {request === "waiting" && invitation && <InvitationBox invitation={invitation} />}
       {request === "asked" && (
         <p>
           <span className="spinner" /> Accept the request in your wallet.
@@ -506,7 +505,6 @@ function PresenceStep({
 
 function ConnectWallet({ e }: { e: Enrollment }) {
   const [invitation, setInvitation] = useState<Invitation | null>(null);
-  const [ca, setCa] = useState<CaInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const asked = useRef(false);
   const create = () =>
@@ -518,20 +516,18 @@ function ConnectWallet({ e }: { e: Enrollment }) {
     if (asked.current) return;
     asked.current = true;
     if (!e.person?.requested) create();
-    api.ca().then(setCa);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const command =
-    invitation && ca && e.person
-      ? `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${sh(invitation.url)} \\\n  --offer ${sh(e.person.offer)} \\\n  --root ${ca.root_fingerprint}`
-      : "";
   return (
     <div className="card">
       <h2>Connect your wallet</h2>
       <p className="lead">The checks passed. Your wallet makes a new key and asks for its certificate.</p>
+      <p>
+        In Open Wallet, paste the link, press <strong>See what the CA offers</strong>, and choose this certificate. Don't enter an email.
+      </p>
       <div className="notice">Use this in your own wallet only. Anyone you give it to could get a certificate in your name.</div>
       {error && <div className="notice error">{error}</div>}
-      {invitation && !e.person?.requested && <InvitationBox invitation={invitation} command={command} />}
+      {invitation && !e.person?.requested && <InvitationBox invitation={invitation} />}
       {e.person?.requested && (
         <p>
           <span className="spinner" /> A wallet is connecting.

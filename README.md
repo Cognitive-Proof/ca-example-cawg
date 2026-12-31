@@ -103,8 +103,8 @@ invitation. On SIGTERM the CA waits up to 8 seconds for exchanges to finish. Run
 
 ## Try it with the test wallet
 
-`enroll-wallet` is a command-line DIDComm wallet that does the applicant's side. The enrollment
-page and `/wallet` show the exact command with their invitation, for example:
+`enroll-wallet` is a command-line DIDComm wallet that does the applicant's side. Give it
+the link of the invitation that a page shows, for example:
 
 ```bash
 cargo run --bin enroll-wallet -- enroll --invitation '<url>' --email you@example.com --root <root fingerprint>

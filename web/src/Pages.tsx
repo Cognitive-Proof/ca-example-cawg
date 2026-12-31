@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, dateTime, date, sh, useOutbox, type CaInfo, type Invitation } from "./api";
+import { api, dateTime, date, useOutbox, type CaInfo, type Invitation } from "./api";
 import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
@@ -14,9 +14,6 @@ export function WalletPage() {
     create();
     api.ca().then(setCa);
   }, []);
-  const url = invitation ? sh(invitation.url) : "";
-  const root = ca ? ` --root ${ca.root_fingerprint}` : "";
-  const command = `cargo run --bin enroll-wallet -- enroll \\\n  --invitation ${url} \\\n  --email you@example.com${root}`;
   return (
     <FlowShell eyebrow="CAWG Certificate Enrollment 1.0" title="Enroll from your wallet">
       <div className="layout">
@@ -36,7 +33,7 @@ export function WalletPage() {
               }}
             />
             <p className="small muted" style={{ margin: "12px 0 18px" }}>Accept it to get a certificate for a person. A service's agent or a revocation doesn't need it.</p>
-            {invitation && <InvitationBox invitation={invitation} command={command} />}
+            {invitation && <InvitationBox invitation={invitation} />}
             <div className="actions">
               <button className="secondary" onClick={() => create()}>
                 New invitation
@@ -63,19 +60,6 @@ export function WalletPage() {
                 <p>Send a revoke signed by the certificate's key. It's in the CRL at once.</p>
               </div>
             </div>
-            <p className="small muted" style={{ marginTop: 18 }}>
-              With the test wallet (one invitation per command):
-            </p>
-            <pre className="cmd">{`# a service's agent key (prints a did.json to publish at the origin first)
-cargo run --bin enroll-wallet -- did-doc --key agent.pem --origin https://service.example
-cargo run --bin enroll-wallet -- enroll --invitation ${url || "<url>"} --agent did:web:service.example --key agent.pem
-
-# renew with a new key
-cargo run --bin enroll-wallet -- renew --invitation <url> --email you@example.com \\
-  --serial <serial> --old-key wallet/key.pem --key wallet/key2.pem
-
-# revoke
-cargo run --bin enroll-wallet -- revoke --invitation <url> --serial <serial> --key wallet/key2.pem`}</pre>
             <p className="help">
               Want a higher-assurance certificate? <a href="/enroll">Use web enrollment</a> instead.
             </p>
@@ -244,10 +228,6 @@ export function OobPage() {
             showed it.
           </p>
           {invitation ? <pre className="agreement">{JSON.stringify(invitation, null, 2)}</pre> : <div className="notice error">This link has no invitation.</div>}
-          <p className="small muted" style={{ marginTop: 16 }}>
-            With the test wallet:
-          </p>
-          <pre className="cmd">{`cargo run --bin enroll-wallet -- enroll --invitation ${sh(location.href)} --email you@example.com`}</pre>
         </div>
       </div>
     </FlowShell>

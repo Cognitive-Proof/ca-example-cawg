@@ -2253,7 +2253,12 @@ mod person {
             let mut hand = Hand::new(&page.invitation().await).await;
             let mut request = hand.request(&offer);
             change(&mut request.body);
-            assert_eq!(code_of(&hand.ask(request).await), code, "change {n}");
+            let refused = hand.ask(request).await;
+            assert_eq!(code_of(&refused), code, "change {n}");
+            if code == problem::ENROLLMENT_NOT_FOUND {
+                let comment = refused.body["comment"].as_str().unwrap();
+                assert!(comment.contains("choose the offer"), "{comment}");
+            }
         }
         // Invitations without the checks
         let id = ca.verified_enrollment("pat@example.com").await;

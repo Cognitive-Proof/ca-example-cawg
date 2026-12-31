@@ -64,8 +64,8 @@ function Stepper({ steps, current }: { steps: string[]; current: number }) {
   );
 }
 
-/** A DIDComm invitation: QR code, link, and the test wallet's command. */
-export function InvitationBox({ invitation, command }: { invitation: Invitation; command: string }) {
+/** A DIDComm invitation: QR code and link. */
+export function InvitationBox({ invitation }: { invitation: Invitation }) {
   const [copied, setCopied] = useState(false);
   const left = useCountdown(invitation.expires);
   return (
@@ -87,10 +87,6 @@ export function InvitationBox({ invitation, command }: { invitation: Invitation;
             {copied ? "Copied" : "Copy"}
           </button>
         </div>
-        <p className="small muted" style={{ marginTop: 16 }}>
-          No wallet? Use the test wallet in this CA's repository:
-        </p>
-        <pre className="cmd">{command}</pre>
       </div>
     </div>
   );
