@@ -79,6 +79,8 @@ export type Enrollment = {
   pending_key: string | null;
   error: string | null;
   certificate: Certificate | null;
+  /** Revokes the certificate without this browser session. Only for a verified person. */
+  revocation_code: string | null;
   /** Only for a verified person. */
   person: {
     document: IdDocument | null;
@@ -138,6 +140,7 @@ export const api = {
   enrollmentInvitation: (id: string) => call<Invitation>("POST", `/api/enrollments/${id}/invitation`, {}),
   confirm: (id: string, fingerprint: string) => call("POST", `/api/enrollments/${id}/confirm`, { fingerprint }),
   revoke: (id: string) => call("POST", `/api/enrollments/${id}/revoke`, {}),
+  revokeWithCode: (code: string) => call<{ serial: string; already: boolean }>("POST", "/api/revoke", { code }),
   createPerson: (offer: string) => call<{ id: string }>("POST", "/api/persons", { offer }),
   cardInvitation: (id: string) => call<Invitation>("POST", `/api/enrollments/${id}/card`, {}),
   checkDocument: (id: string, specimen: string) => call("POST", `/api/enrollments/${id}/document`, { specimen }),

@@ -22,7 +22,7 @@ when given a key; without one, codes are kept at `/outbox`.
 | **A DID** (`/did`) | A person's certificate that names their DID instead of an email. The CA checks that the DID lists the key. |
 | **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). `/person/professional-name` gives one with a [stage name or pen name](#a-professional-name-simulated), and `/person/autra` one with a professional name and [AUTRA](#an-autra-member-simulated). |
 | **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
-| **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
+| **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. A verified person's page ends with the browser session, so it shows a code that revokes the certificate later, at `/revoke`; the CA keeps only its hash. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
 | **Subscriber agreement** | A person accepts it on the page before they get an email or DID certificate, and the CA records its version, digest and time. The text is at `/agreement.txt`. The simulated offers have their own, which the wallet's signed approval accepts. |
 | **Transparency** | `/certificates` lists every certificate by serial number, with its type, dates and status. It doesn't say whose it is: no name, email, DID or key. Only the enrollment's own page has the certificate. |
 | **CA identity** | `did:web` at `/.well-known/did.json`, with DIDComm endpoints and a `CawgCertificateAuthority` service naming the root's fingerprint. The root is at `/ca.pem`. |
@@ -262,10 +262,11 @@ The end-to-end tests cover:
 - a wallet refusing an unexpected root, after which the CA revokes the certificate;
 - `did:web` agents, with a listed and an unlisted key: Ed25519, and P-256 as a Multikey and as a JWK, with renewal and revocation;
 - refusing a P-256 key for a person;
+- `did:web` documents: none from a private or loopback address, unless the CA itself runs on localhost, and none over 256 KB;
 - a person's DID, as `did:key` and `did:web`, one that doesn't list the key or can't be read, and its renewal;
 - a professional name: the names and proofs that are refused, and the legal name staying out of everything public;
 - an AUTRA member: the name and AUTRA from the card, cards that are refused, an ID that isn't the member's, a restart, and a wallet that would only ping over HTTP;
-- a verified person: the exact certificate that was approved, its end with the ID, failed and missing checks, another browser, a wrong or missing approval,
+- a verified person: the exact certificate that was approved, the code that revokes it, its end with the ID, failed and missing checks, another browser, a wrong or missing approval,
   a request for another offer, a restart, and the offer being off by default;
 - the DID document and Discover Features;
 - retries: a lost answer is sent again, also after a restart, and nothing is issued, revoked, mailed or counted twice;

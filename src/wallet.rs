@@ -383,7 +383,7 @@ async fn verify_ca(ws: &WsSession, challenge: &Message, thid: &str) -> Result<St
     check_answer(ws, challenge, thid, fields, &[CA_PROOF])?;
     let from = challenge.from.as_deref().unwrap_or_default();
     let did = proof::claimed_ca(challenge, from)?;
-    let document = web::document(&web::client(), &did).await?;
+    let document = web::Documents::new(true)?.get(&did).await?;
     proof::verify_ca(challenge, from, &document)?;
     Ok(did)
 }
@@ -426,7 +426,7 @@ async fn verify_preview(
     let fields = &["nonce", "offer", "certificate", "agreement"];
     check_answer(ws, msg, thid, fields, &["agreement", CA_PROOF])?;
     let from = msg.from.as_deref().unwrap_or_default();
-    let document = web::document(&web::client(), ca_did).await?;
+    let document = web::Documents::new(true)?.get(ca_did).await?;
     proof::verify_ca_as(msg, from, ca_did, &document)?;
     let agreement = attachment_text(msg, "agreement")
         .ok_or_else(|| anyhow!("the preview has no agreement that can be read"))?;

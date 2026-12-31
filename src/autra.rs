@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    didcomm::{agent::CardPending, web},
+    didcomm::agent::CardPending,
     enroll::{InvitationView, Service, INVITATION_TTL},
     now_secs,
     offer::{Names, Organization},
@@ -78,8 +78,8 @@ impl Card {
 
     /// Whether these are the legal names on the card.
     pub fn is_for(&self, given: &str, family: &str) -> bool {
-        let card = Names::new(&self.given_name, &self.family_name);
-        matches!((card, Names::new(given, family)), (Ok(a), Ok(b)) if a == b)
+        let card = Names::legal(&self.given_name, &self.family_name);
+        matches!((card, Names::legal(given, family)), (Ok(a), Ok(b)) if a == b)
     }
 }
 
@@ -181,7 +181,7 @@ fn check(
         checked_at: now,
     };
     Names::professional(&checked.professional_name)?;
-    Names::new(&checked.given_name, &checked.family_name)?;
+    Names::legal(&checked.given_name, &checked.family_name)?;
     Ok(checked)
 }
 
@@ -307,7 +307,7 @@ impl Service {
             let presentation = attached(&answer, FORMAT_PEX_PRESENTATION);
             let presentation = presentation.context("the wallet's answer has no card")?;
             // Now, not from an earlier time: AUTRA may have changed its keys
-            let document = web::document(&self.http, &self.autra).await?;
+            let document = self.documents.get(&self.autra).await?;
             let document = DidDoc::from_json(&self.autra, &document)?;
             let now = now_secs();
             let card = check(&presentation, (&challenge, &self.origin), document, now)?;

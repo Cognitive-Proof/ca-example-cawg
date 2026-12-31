@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::{
     autra::Card,
@@ -54,6 +55,9 @@ const AUTRA_PAGE: &str = "/person/autra";
 pub struct PersonCheck {
     /// SHA-256 of the token in the browser's cookie.
     pub session: String,
+    /// SHA-256 of the [`revocation_code`]. It outlives the browser session.
+    #[serde(default)]
+    pub revocation: Option<String>,
     pub offer: OfferRef,
     pub document: Option<Document>,
     /// The offer is for a professional name, not the one on the ID.
@@ -182,6 +186,19 @@ impl PersonCheck {
             card: self.card.clone(),
             presence,
         })
+    }
+
+    /// Whether it still has details of a person that no wallet asked for in
+    /// time. Once one did, the exchange with it ends the checks.
+    fn expired(&self, now: i64) -> bool {
+        let checked = [
+            self.card.as_ref().map(|c| c.checked_at),
+            self.document.as_ref().map(|d| d.checked_at),
+            self.name.as_ref().map(|n| n.checked_at),
+            self.presence.as_ref().map(|p| p.at),
+        ];
+        let last = checked.into_iter().flatten().max();
+        !self.requested && last.is_some_and(|at| now > at + CHECK_TTL)
     }
 }
 
@@ -489,7 +506,53 @@ pub fn page(origin: &str, offer: &Offer) -> String {
     page.unwrap_or_else(|| format!("{origin}{AUTRA_PAGE}"))
 }
 
+/// The code that revokes the certificate from this browser session. It is
+/// made from the session's token, so the page can show it again and the CA
+/// doesn't have to keep it.
+pub fn revocation_code(token: &str) -> String {
+    let hash = Sha256::digest(format!("revocation code {token}"));
+    // 125 bits
+    let symbols: Vec<u8> = hash[..25]
+        .iter()
+        .map(|b| CODE_SYMBOLS[usize::from(b % 32)])
+        .collect();
+    let groups: Vec<_> = symbols.chunks(5).map(String::from_utf8_lossy).collect();
+    groups.join("-")
+}
+
+/// Crockford's base 32: without letters that look like others.
+const CODE_SYMBOLS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// Of a code as somebody may type it.
+pub fn code_digest(code: &str) -> String {
+    let plain = code.chars().filter(char::is_ascii_alphanumeric);
+    let plain: String = plain
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            c => c,
+        })
+        .collect();
+    offer::digest(plain.as_bytes())
+}
+
 impl Service {
+    /// Revokes the certificate that this code was shown with. Returns its
+    /// serial, and false if it was already revoked.
+    pub fn revoke_with_code(&self, code: &str) -> Result<(String, bool)> {
+        let digest = code_digest(code);
+        let serial = self.store.read(|s| {
+            let ours = |e: &&Enrollment| {
+                let person = e.person.as_ref();
+                person.is_some_and(|p| p.revocation.as_ref() == Some(&digest))
+            };
+            s.enrollments.values().find(ours)?.serial.clone()
+        });
+        let serial = serial.ok_or_else(|| anyhow!("no certificate has this revocation code"))?;
+        let revoked = self.revoke(&serial, "keyCompromise")?;
+        Ok((serial, revoked))
+    }
+
     /// The offer with this id, if this CA has it.
     pub fn offer(&self, id: &str) -> Result<&Offer> {
         self.offers
@@ -518,6 +581,7 @@ impl Service {
         let mut enrollment = Enrollment::new(id.clone(), String::new());
         enrollment.person = Some(PersonCheck {
             session: offer::digest(token.as_bytes()),
+            revocation: Some(code_digest(&revocation_code(&token))),
             offer: offer.reference.clone(),
             document: None,
             professional: offer.is_professional(),
@@ -558,8 +622,13 @@ impl Service {
             if offer::day(&document.expiry_date)? <= now {
                 bail!("this document has expired");
             }
-            names(&document, None, None)?;
             let (given, family) = (&document.given_name, &document.family_name);
+            if p.professional {
+                // The certificate shows another name
+                Names::legal(given, family)?;
+            } else {
+                names(&document, None, None)?;
+            }
             if p.card.as_ref().is_some_and(|c| !c.is_for(given, family)) {
                 bail!("the name on this document isn't the legal name on the AUTRA card");
             }
@@ -653,6 +722,23 @@ impl Service {
             e.invitation_id = None;
             Ok(())
         })?
+    }
+
+    /// Deletes the checks that are too old to use, such as those of a person
+    /// who closed the page.
+    pub fn expire_checks(&self) -> Result<()> {
+        let now = now_secs();
+        let expired = |e: &Enrollment| {
+            e.serial.is_none() && e.person.as_ref().is_some_and(|p| p.expired(now))
+        };
+        if self.store.read(|s| s.enrollments.values().any(expired)) {
+            self.store.write(|s| {
+                for e in s.enrollments.values_mut().filter(|e| expired(e)) {
+                    e.stop("the checks took too long");
+                }
+            })?;
+        }
+        Ok(())
     }
 
     fn change_person(

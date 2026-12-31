@@ -1937,6 +1937,46 @@ mod person {
     }
 
     #[tokio::test]
+    async fn the_code_revokes_after_the_browser_closed() {
+        let mut ca = Ca::start().await;
+        let (code, serial, id);
+        {
+            let shared = Arc::new(ca);
+            let page = Page::passed(&shared, "passport").await;
+            assert_eq!(page.view().await["revocation_code"], Value::Null);
+            let (cert, _) = enroll(&page, true).await;
+            serial = cert.unwrap().serial;
+            let view = page.reaches("issued").await;
+            code = view["revocation_code"].as_str().unwrap().to_string();
+            // The same after a reload
+            assert_eq!(page.view().await["revocation_code"], code.as_str());
+            id = page.id.clone();
+            drop(page);
+            ca = Arc::into_inner(shared).expect("nothing else uses the CA");
+        }
+        assert_eq!(code.len(), 29, "{code}");
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        assert!(!state.contains(&code) && !state.contains(&code.replace('-', "")));
+
+        // No cookie any more, and a restart in between
+        ca.restart(|_| ()).await;
+        let path = format!("/api/enrollments/{id}/revoke");
+        assert_eq!(ca.post(&path, json!({})).await.0, 404);
+        for wrong in ["", "00000-00000-00000-00000-00000", &code[..28]] {
+            let refused = ca.post("/api/revoke", json!({ "code": wrong })).await;
+            assert_eq!(refused.0, 400, "{wrong}: {}", refused.1);
+        }
+        assert!(ca.crl_serials().await.is_empty());
+        // However it is typed
+        let typed = code.to_lowercase().replace('-', " ").replace('0', "o");
+        let done = ca.post("/api/revoke", json!({ "code": typed })).await;
+        assert_eq!(done, (200, json!({ "serial": serial, "already": false })));
+        assert_eq!(ca.crl_serials().await, std::slice::from_ref(&serial));
+        let again = ca.post("/api/revoke", json!({ "code": code })).await;
+        assert_eq!(again, (200, json!({ "serial": serial, "already": true })));
+    }
+
+    #[tokio::test]
     async fn a_professional_name_is_certified_and_the_legal_name_stays_private() {
         let ca = Arc::new(Ca::start().await);
         let page = Page::named(&ca).await;
@@ -2375,6 +2415,52 @@ mod person {
         page.refused("invitation", json!({})).await;
     }
 
+    /// Somebody who closes the page never presses Stop.
+    #[tokio::test]
+    async fn checks_that_nobody_finishes_are_deleted() {
+        let autra = Autra::start().await;
+        let mut ca = ca_of(&autra).await;
+        let left = {
+            let page = Page::with_card(&ca, &autra.card(|_| {})).await;
+            page.ok("document", json!({ "specimen": "member" })).await;
+            (page.id.clone(), page.cookie.clone())
+        };
+        let recent = {
+            let page = Page::passed(&ca, "passport").await;
+            (page.id.clone(), page.cookie.clone())
+        };
+        let mut inner = Arc::into_inner(ca).unwrap();
+        inner
+            .restart(|dir| {
+                let path = dir.join("state.json");
+                let mut state: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                let person = &mut state["enrollments"][&left.0]["person"];
+                for check in ["card", "name", "document"] {
+                    let at = person[check]["checked_at"].as_i64().unwrap();
+                    person[check]["checked_at"] = json!(at - 31 * 60);
+                }
+                std::fs::write(&path, state.to_string()).unwrap();
+            })
+            .await;
+        ca = Arc::new(inner);
+        let page = |(id, cookie): (String, String), offer| Page {
+            ca: ca.clone(),
+            id,
+            cookie,
+            offer,
+        };
+        let view = page(left, "autra-member").view().await;
+        assert_eq!(view["step"], "failed");
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        for private in ["Sterling", "Smith", "AUTRA-00123456", "SPECIMEN-P-0004"] {
+            assert!(!state.contains(private), "{private}");
+        }
+        // Those that can still be used stay
+        let view = page(recent, "verified-person").view().await;
+        assert_eq!(view["step"], "connect");
+    }
+
     #[tokio::test]
     async fn the_offer_is_only_there_when_turned_on() {
         let on = Ca::start().await;
@@ -2569,6 +2655,34 @@ mod person {
             assert!(!public.contains(private) && !shown.contains(private));
             assert!(!der.windows(private.len()).any(|w| w == private.as_bytes()));
         }
+    }
+
+    /// The limit on a name in a certificate isn't for one that stays out.
+    #[tokio::test]
+    async fn a_member_can_have_a_long_legal_name() {
+        let autra = Autra::start().await;
+        let ca = ca_of(&autra).await;
+        let (given, family) = ("G".repeat(100), "F".repeat(100));
+        let card = autra.card(|c| {
+            c["credentialSubject"]["given_name"] = json!(given);
+            c["credentialSubject"]["family_name"] = json!(family);
+        });
+        // Still only with an ID that has it
+        let page = Page::with_card(&ca, &card).await;
+        page.refused("document", json!({ "specimen": "passport" }))
+            .await;
+        let page = Page::member(&ca, &card).await;
+        let (cert, _) = enroll(&page, true).await;
+        let subject = leaf(&cert.unwrap()).subject;
+        assert_eq!(subject[0].1, "Jane Sterling");
+        assert!(subject.iter().all(|(_, v)| *v != given && *v != family));
+
+        // A name that goes in the certificate still has to fit
+        let page = Page::start_for(&ca, "autra-member").await;
+        let url = page.card_invitation().await;
+        let long = autra.card(|c| c["credentialSubject"]["professional_name"] = json!(given));
+        let told = wallet::present_card(&url, &long).await.unwrap_err();
+        assert!(told.to_string().contains("too long"), "{told}");
     }
 
     #[tokio::test]

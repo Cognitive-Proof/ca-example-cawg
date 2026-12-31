@@ -316,7 +316,7 @@ function Faq() {
     ["Why confirm a fingerprint?", "Anyone who sees your invitation's QR code could connect their own wallet. Confirming the key here means only the wallet you're holding gets the certificate."],
     ["Where do the emails go?", "This example doesn't send email. Codes are kept in Sent emails, linked at the bottom of every page."],
     ["Is this a real certificate authority?", "No. NotSSL Example issues under its own example root, or a CAWG test root if it's configured with one. Validators only trust it if you tell them to."],
-    ["How do I revoke a certificate?", "Send a revoke from your wallet, signed by the certificate's key. If you lost the key, revoke it from your enrollment page."],
+    ["How do I revoke a certificate?", "Send a revoke from your wallet, signed by the certificate's key. If you lost the key, revoke it from your enrollment page, or at /revoke with the code you got with it."],
   ];
   return (
     <section id="faq" className="section section-alt">

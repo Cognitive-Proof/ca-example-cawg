@@ -703,11 +703,15 @@ impl Organization {
 
 impl Names {
     pub fn new(given: &str, family: &str) -> Result<Self> {
-        Self::Legal {
+        Self::legal(given, family)?.checked()
+    }
+
+    /// A legal name that isn't certified, so it can have any length.
+    pub fn legal(given: &str, family: &str) -> Result<Self> {
+        Ok(Self::Legal {
             given: normal(given)?,
             family: normal(family)?,
-        }
-        .checked()
+        })
     }
 
     pub fn professional(name: &str) -> Result<Self> {
