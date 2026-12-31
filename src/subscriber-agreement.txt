@@ -1,0 +1,21 @@
+NotSSL Example: subscriber agreement for an email or DID test certificate
+Version 2026-12
+
+This is a demonstration. NotSSL Example is not a real certificate authority.
+The level of assurance in the certificate, LOA1, is a test value.
+
+By accepting, you agree that:
+
+1. The email address or DID that you give is yours to use.
+2. The certificate is for testing only. It shows that you controlled the email
+   address or DID when it was issued, and not who you are. You won't present it
+   as more than that.
+3. The certificate, with the email address or DID in it, goes into every file
+   you sign with it, where anybody can read it. Files you have shared can't be
+   changed afterwards.
+4. This CA keeps the certificate, with the email address or DID in it, and when
+   you accepted this agreement. Its public page, /certificates, lists every
+   certificate, but not whose it is.
+5. You keep the private key to yourself, and revoke the certificate if the
+   key is lost or somebody else may have it.
+6. The CA may revoke the certificate at any time.

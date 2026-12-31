@@ -25,10 +25,17 @@ should pin. To issue under did-com-o-tron's CAWG test root, set
 | | Where the invitation comes from | What the CA does |
 |---|---|---|
 | **Web enrollment** | The person verifies their email at `/enroll/…` on the site. The page shows an invitation (QR and link) **bound to that enrollment**. | Method `enrollment`. The CA sends a key fingerprint; the person confirms on the web page that it matches the one the wallet shows; then the CA issues. |
-| **Public invitation** | The `/wallet` page, or `POST /api/invitations` → `{ "url": … }`. | Method `email-code` for a person (a 6-digit code is emailed to them and they type it into the wallet), `did` for a person who wants their DID in the certificate instead of an email, `did-web` for a service's agent, `renewal` if the request names a certificate to renew, or `revoke`. |
+| **Public invitation** | The `/wallet` page, or `POST /api/invitations` → `{ "url": … }`. A person's new certificate needs an accepted [subscriber agreement](#the-subscriber-agreement). | Method `email-code` for a person (a 6-digit code is emailed to them and they type it into the wallet), `did` for a person who wants their DID in the certificate instead of an email, `did-web` for a service's agent, `renewal` if the request names a certificate to renew, or `revoke`. |
 
 The invitation does not carry the email. For a web enrollment the wallet must ask the person,
 and it must be **the email they verified on the site**.
+
+### The subscriber agreement
+
+A person accepts it on the site before the invitation, so the wallet has nothing to send. With an invitation that nobody accepted it for, the CA refuses
+a person's `request` with `proofing-failed`, and the `comment` says where to accept it. A service, a `revoke`, or a renewal under the same agreement
+doesn't need it. A test that has no browser sends the digest that `GET /api/ca` has at `agreement.sha256`:
+`POST /api/invitations` with `{ "agreement": "…" }`, or `POST /api/enrollments` with `{ "email": "…", "agreement": "…" }`.
 
 ## 3. Transport
 
@@ -267,12 +274,12 @@ and [the current draft](https://github.com/Cognitive-Proof/did-com-o-tron/pull/1
    1. Open `http://localhost:4011/enroll`, enter an email, then enter the code from `/outbox`.
    2. Give the invitation link from the page to your wallet.
    3. Check the fingerprint your wallet shows against the page, and click "Yes, it matches".
-2. **Email code.** Get a URL with `curl -X POST localhost:4011/api/invitations`. The code
+2. **Email code.** Get a URL from `http://localhost:4011/wallet`, after accepting the agreement there. The code
    arrives in `/outbox`.
 3. **Compare with the reference wallet.**
    `cargo run --bin enroll-wallet -- enroll --invitation '<url>' --email you@example.com`
    does the same exchange. `tests/enroll.rs` runs every flow end to end, refusals included.
-4. **Check results.** `/certificates` lists what was issued; `/crl` is the CRL, and `/root.crl` the root's.
+4. **Check results.** `/certificates` lists the serial numbers and status of what was issued; `/crl` is the CRL, and `/root.crl` the root's.
 
 ## 10. Not yet
 

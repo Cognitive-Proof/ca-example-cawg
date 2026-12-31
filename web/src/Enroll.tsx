@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { api, date, sh, useOutbox, type CaInfo, type Certificate, type Enrollment, type Invitation } from "./api";
+import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
 
 const STEPS = ["Email", "Verify", "Connect wallet", "Confirm key", "Certificate"];
@@ -10,11 +11,17 @@ export function EnrollStart() {
   const [email, setEmail] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [ca, setCa] = useState<CaInfo | null>(null);
+  const [accepted, setAccepted] = useState(false);
+  useEffect(() => {
+    api.ca().then(setCa, (err) => setError(String(err.message)));
+  }, []);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!ca || !accepted) return;
     setBusy(true);
     try {
-      const { id } = await api.createEnrollment(email);
+      const { id } = await api.createEnrollment(email, ca.agreement.sha256);
       location.href = `/enroll/${id}`;
     } catch (err) {
       setError(String((err as Error).message));
@@ -31,7 +38,8 @@ export function EnrollStart() {
           <form onSubmit={submit}>
             <label htmlFor="email">Email</label>
             <input id="email" type="email" required autoFocus placeholder="you@example.com" value={email} onChange={(e) => setEmail(e.target.value)} />
-            <OtherWays />
+            <OtherWays offered={!!ca?.offers.length} />
+            <Agree ca={ca} what="My email address" checked={accepted} onChange={setAccepted} />
             <div className="actions">
               <button disabled={busy}>Continue</button>
             </div>
@@ -43,14 +51,7 @@ export function EnrollStart() {
   );
 }
 
-function OtherWays() {
-  const [offered, setOffered] = useState(false);
-  useEffect(() => {
-    api.ca().then(
-      (ca) => setOffered(ca.offers.length > 0),
-      () => {},
-    );
-  }, []);
+function OtherWays({ offered }: { offered: boolean }) {
   return (
     <p className="small muted" style={{ marginTop: 16 }}>
       The email becomes public in everything you sign. Rather not? <a href="/did">Use a DID</a>
@@ -264,7 +265,7 @@ export function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate;
             Lost your key? Revoke
           </button>
         )}
-        <a className="button" href={`/api/certificates/${cert.serial}/chain.pem`}>
+        <a className="button" href={`/api/enrollments/${id}/chain.pem`}>
           Download chain
         </a>
       </div>
@@ -272,7 +273,7 @@ export function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate;
   );
 }
 
-export function CertCard({ cert }: { cert: Certificate }) {
+function CertCard({ cert }: { cert: Certificate }) {
   return (
     <div className="cert-card">
       <div className="cert-head">

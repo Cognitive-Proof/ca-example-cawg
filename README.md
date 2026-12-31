@@ -23,7 +23,8 @@ when given a key; without one, codes are kept at `/outbox`.
 | **Verified person** (`/person`) | Off by default, and simulated: a certificate with a name instead of an email. See [below](#a-verified-person-simulated). `/person/professional-name` gives one with a [stage name or pen name](#a-professional-name-simulated). |
 | **Certificates** | Leaves for Ed25519 keys, or P-256 keys for an `agent`. `participant`: rfc822Name = the email, EKU `emailProtection` + `documentSigning`. `agent`: URI = the service's origin, EKU `documentSigning`. The subject names only that email or host. An intermediate issues them, so a chain is leaf, intermediate, root. Each leaf carries a CRL distribution point and a certificate policy naming its proofing method. |
 | **Revocation** | A `revoke` signed by the certificate's key, or from the enrollment page if the key is lost. The CRL is at `/crl`. The intermediate has its own from the root, at `/root.crl`. |
-| **Transparency** | `/certificates` lists everything issued. |
+| **Subscriber agreement** | A person accepts it on the page before they get an email or DID certificate, and the CA records its version, digest and time. The text is at `/agreement.txt`. The simulated offers have their own, which the wallet's signed approval accepts. |
+| **Transparency** | `/certificates` lists every certificate by serial number, with its type, dates and status. It doesn't say whose it is: no name, email, DID or key. Only the enrollment's own page has the certificate. |
 | **CA identity** | `did:web` at `/.well-known/did.json`, with DIDComm endpoints and a `CawgCertificateAuthority` service naming the root's fingerprint. The root is at `/ca.pem`. |
 
 Certificate policies (UUID-based `2.25` OIDs, so they need no registration):
@@ -141,6 +142,10 @@ The service's `did.json` must list the key under `assertionMethod`, as a `Multik
 
 Each invitation works for one wallet: get a new one for each command.
 
+A new certificate for a person needs an invitation from after they accepted the subscriber agreement, on `/enroll`, `/did` or `/wallet`. Through the API, send the
+`agreement.sha256` of `GET /api/ca` as `agreement` in `POST /api/invitations` or `POST /api/enrollments`. A service, a revocation, or a renewal under the
+same agreement doesn't need it.
+
 ## A verified person (simulated)
 
 With `SIMULATED_PERSON=1`, `/person` issues a certificate with a person's name, on a government photo ID and a check that
@@ -168,7 +173,7 @@ cargo run --bin enroll-wallet -- enroll --invitation '<url>' --offer http://loca
 ```
 
 Limits: these certificates aren't renewed. In a Sign-off the person is identified by the key's `did:key`, and the name is only shown. Like all others, they are listed at
-`/certificates`, name included. A real CA would replace `check_document`, `check_name` and `check_presence` in `src/person.rs`.
+`/certificates`, without the name. A real CA would replace `check_document`, `check_name` and `check_presence` in `src/person.rs`.
 
 ## A professional name (simulated)
 
@@ -213,6 +218,8 @@ cargo test
 The end-to-end tests cover:
 - web enrollment, with the fingerprint confirmed on the page and the invitation single-use;
 - an invitation used with another email;
+- the subscriber agreement: nothing is issued or mailed to a person without it, and what the CA records;
+- the public list, which doesn't say whose a certificate is;
 - email codes, with a retry;
 - refusing a key that was certified before, for anyone, also in a renewal or after revocation;
 - renewal, with and without a valid prior proof, once per certificate, with the old one left valid;

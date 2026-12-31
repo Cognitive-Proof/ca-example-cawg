@@ -86,6 +86,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         .route("/crl", get(crl))
         .route("/root.crl", get(root_crl))
         .route("/api/ca", get(ca_info))
+        .route("/agreement.txt", get(agreement))
         .route("/offers/{name}", get(offer_manifest))
         .route("/offers/{name}/agreement.txt", get(offer_agreement))
         .route("/api/persons", post(create_person))
@@ -101,11 +102,11 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
             "/api/enrollments/{id}/invitation",
             post(enrollment_invitation),
         )
+        .route("/api/enrollments/{id}/chain.pem", get(chain_pem))
         .route("/api/enrollments/{id}/confirm", post(confirm))
         .route("/api/enrollments/{id}/revoke", post(revoke_enrollment))
         .route("/api/invitations", post(public_invitation))
         .route("/api/certificates", get(certificates))
-        .route("/api/certificates/{serial}/chain.pem", get(chain_pem))
         .route("/api/outbox", get(outbox))
         .fallback_service(ServeDir::new(&config.web_dist).fallback(ServeFile::new(index)))
         .with_state(service.clone());
@@ -172,6 +173,12 @@ async fn root_crl(State(svc): State<AppState>) -> Result<Response, ApiError> {
         .into_response())
 }
 
+/// The subscriber agreement for an email or a DID.
+async fn agreement() -> Response {
+    let kind = [(header::CONTENT_TYPE, "text/plain; charset=utf-8")];
+    (kind, enroll::AGREEMENT).into_response()
+}
+
 /// The offer at `/offers/{name}`.
 fn offer_at<'a>(svc: &'a Service, name: &str) -> Result<&'a Offer, ApiError> {
     svc.offer(&format!("{}/offers/{name}", svc.origin))
@@ -223,6 +230,11 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
         ],
         "issued": issued,
         "revoked": revoked,
+        "agreement": {
+            "version": enroll::AGREEMENT_VERSION,
+            "url": format!("{}/agreement.txt", svc.origin),
+            "sha256": offer::digest(enroll::AGREEMENT),
+        },
         "offers": svc.offers.iter().map(|o| json!({
             "id": o.reference.id,
             "title": o.manifest.title,
@@ -243,6 +255,9 @@ async fn ca_info(State(svc): State<AppState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct NewEnrollment {
     email: String,
+    /// The digest of the subscriber agreement they accepted.
+    #[serde(default)]
+    agreement: String,
 }
 
 async fn create_enrollment(
@@ -250,7 +265,7 @@ async fn create_enrollment(
     Json(body): Json<NewEnrollment>,
 ) -> Result<Json<Value>, ApiError> {
     Ok(Json(
-        json!({ "id": svc.create_enrollment(&body.email).await? }),
+        json!({ "id": svc.create_enrollment(&body.email, &body.agreement).await? }),
     ))
 }
 
@@ -490,8 +505,20 @@ async fn revoke_enrollment(
     Ok(Json(json!({ "ok": true })))
 }
 
-async fn public_invitation(State(svc): State<AppState>) -> Result<Json<Value>, ApiError> {
-    Ok(Json(invitation_view(svc.invite_public().await?)))
+#[derive(Deserialize)]
+struct NewInvitation {
+    /// The digest of the subscriber agreement, if they accepted it. Only a
+    /// person's new certificate needs it.
+    agreement: Option<String>,
+}
+
+async fn public_invitation(
+    State(svc): State<AppState>,
+    body: Option<Json<NewInvitation>>,
+) -> Result<Json<Value>, ApiError> {
+    let agreement = body.and_then(|Json(b)| b.agreement);
+    let view = svc.invite_public(agreement.as_deref()).await?;
+    Ok(Json(invitation_view(view)))
 }
 
 fn invitation_view(view: InvitationView) -> Value {
@@ -508,6 +535,7 @@ fn invitation_view(view: InvitationView) -> Value {
 
 // ---- Certificates, outbox ----
 
+/// For its holder, on the page of their enrollment.
 fn cert_view(c: &CertRecord) -> Value {
     json!({
         "serial": c.serial,
@@ -528,22 +556,40 @@ fn cert_view(c: &CertRecord) -> Value {
     })
 }
 
+/// For everybody: not whose it is, nor what tells. That goes for services too,
+/// so the list doesn't have to tell a name from a host.
+fn public_view(c: &CertRecord) -> Value {
+    json!({
+        "serial": c.serial,
+        "profile": c.profile,
+        "method": c.method,
+        "policy_label": policy::label(&c.policy),
+        "level": policy::level(&c.policy).map(policy::label),
+        "issued": c.issued,
+        "not_after": c.not_after,
+        "acked": c.acked,
+        "revoked": c.revoked.as_ref().map(|r| json!({ "at": r.at, "reason": r.reason })),
+    })
+}
+
 async fn certificates(State(svc): State<AppState>) -> Json<Value> {
     let mut list: Vec<Value> = svc
         .store
-        .read(|s| s.certificates.values().map(cert_view).collect());
+        .read(|s| s.certificates.values().map(public_view).collect());
     list.sort_by_key(|c| -c["issued"].as_i64().unwrap_or_default());
     Json(json!(list))
 }
 
 async fn chain_pem(
     State(svc): State<AppState>,
-    Path(serial): Path<String>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let serial = allowed(&svc, &id, &headers)?.serial.unwrap_or_default();
     let pem = svc
         .store
         .read(|s| s.certificates.get(&serial).map(|c| c.chain_pem.clone()))
-        .ok_or_else(|| ApiError::not_found("no such certificate"))?;
+        .ok_or_else(|| ApiError::not_found("no certificate for this enrollment"))?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/x-pem-file".to_string()),

@@ -95,8 +95,9 @@ enrollment hasn't been shown to. A test CA MAY show its own levels under OIDs of
 
 This protocol can carry an enrollment that meets the policy. Using it doesn't make a certificate compliant.
 
-- An enrollment meant to meet the policy MUST use an [offer](#offers). Only that path has a subscriber agreement
-  and the applicant's approval of the exact certificate.
+- An enrollment meant to meet the policy MUST use an [offer](#offers). Only that path has the applicant's
+  signed approval of the subscriber agreement and the exact certificate. Without an offer, a CA SHOULD have the person accept its agreement
+  on its website before the invitation that they use, and keep a record of it.
 - The `agent` profile is outside the policy, which has no certificate type for services. The leaf MUST carry
   a policy OID of the CA's own for this profile and MUST NOT carry one of the policy's. Nobody may present it as compliant.
 - Rules marked *(proposed)* come from open pull requests against the policy, tracked in the

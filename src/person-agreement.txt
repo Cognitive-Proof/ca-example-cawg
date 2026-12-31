@@ -11,8 +11,8 @@ By approving, you agree that:
 2. The certificate is for testing only. You won't present it as proof of who
    anybody is.
 3. The certificate, with the name in it, goes into every file you sign with
-   it. Files you have shared can't be changed afterwards. This CA also lists
-   every certificate it issues on its public page, /certificates.
+   it. Files you have shared can't be changed afterwards. This CA's public
+   page, /certificates, lists the certificate, but not your name.
 4. You keep the private key to yourself, and revoke the certificate if the
    key is lost or somebody else may have it.
 5. The CA may revoke the certificate at any time.

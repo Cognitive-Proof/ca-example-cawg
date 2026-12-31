@@ -79,7 +79,7 @@ export function PersonStart({ professional }: { professional: boolean }) {
                   <strong>The certificate's dates.</strong> It lasts {offer.max_days} days, or until your ID expires if that's sooner.
                   {professional && " So the end date can show when your ID expires."}
                 </li>
-                <li>This CA also lists every certificate it issues on a public page.</li>
+                <li>This CA's public list shows the certificate, but not your name.</li>
               </ul>
               <h3>What only the CA sees</h3>
               <ul className="bullets">

@@ -11,6 +11,7 @@ use ca_example_cawg::{
         signing::{PublicKey, WalletKey},
         web,
     },
+    enroll,
     http::{build, Config},
     mail::Resend,
     protocol::{problem, Method, Profile},
@@ -125,7 +126,10 @@ impl Ca {
     /// Starts a web enrollment and verifies its email. Returns its id.
     async fn verified_enrollment(&self, email: &str) -> String {
         let (_, created) = self
-            .post("/api/enrollments", json!({ "email": email }))
+            .post(
+                "/api/enrollments",
+                json!({ "email": email, "agreement": agreement() }),
+            )
             .await;
         let id = created["id"].as_str().unwrap().to_string();
         let code = self.latest_code(email).await;
@@ -163,7 +167,9 @@ impl Ca {
     }
 
     async fn public_invitation(&self) -> String {
-        self.post("/api/invitations", json!({})).await.1["url"]
+        self.post("/api/invitations", json!({ "agreement": agreement() }))
+            .await
+            .1["url"]
             .as_str()
             .unwrap()
             .to_string()
@@ -333,11 +339,112 @@ fn leaf(cert: &Certificate) -> x509::LeafInfo {
     x509::leaf_info(&x509::pem_chain(&cert.chain_pem).unwrap()[0]).unwrap()
 }
 
+/// The digest of the subscriber agreement for an email or a DID.
+fn agreement() -> String {
+    ca_example_cawg::offer::digest(enroll::AGREEMENT)
+}
+
+#[tokio::test]
+async fn a_person_accepts_the_agreement_before_a_certificate() {
+    let ca = Arc::new(Ca::start().await);
+    let info = ca.get("/api/ca").await["agreement"].clone();
+    let text = ca.http.get(info["url"].as_str().unwrap()).send().await;
+    let text = text.unwrap().bytes().await.unwrap();
+    assert_eq!(info["sha256"], ca_example_cawg::offer::digest(&text));
+
+    // Not without it, nor with another text
+    for body in [
+        json!({ "email": "pat@example.com" }),
+        json!({ "email": "pat@example.com", "agreement": "other" }),
+    ] {
+        assert_eq!(ca.post("/api/enrollments", body).await.0, 400);
+    }
+    let other = json!({ "agreement": "other" });
+    assert_eq!(ca.post("/api/invitations", other).await.0, 400);
+    assert_eq!(ca.get("/api/outbox").await, json!([]));
+
+    // An invitation that nobody accepted it for: no code is mailed either
+    let bare = || async {
+        let (_, made) = ca.post("/api/invitations", json!({})).await;
+        made["url"].as_str().unwrap().to_string()
+    };
+    let key = new_key();
+    let did = WalletKey::public(&key).did_key();
+    for identifier in ["mailto:pat@example.com", did.as_str()] {
+        let url = bare().await;
+        let mut asks = participant(&url, identifier, &key, None);
+        if identifier == did {
+            asks.proofing = vec![Method::Did];
+        }
+        let err = wallet::enroll(asks, &mut prompt(&ca)).await.unwrap_err();
+        assert_eq!(problem_code(&err), problem::PROOFING_FAILED);
+        assert!(format!("{err:#}").contains("subscriber agreement"));
+    }
+    assert_eq!(ca.get("/api/outbox").await, json!([]));
+
+    // With it, the CA keeps what was accepted and when
+    let url = ca.public_invitation().await;
+    let asks = participant(&url, "mailto:pat@example.com", &key, None);
+    let cert = wallet::enroll(asks, &mut prompt(&ca)).await.unwrap();
+    let kept = |serial: &str| {
+        let state = std::fs::read_to_string(ca.dir.path().join("state.json")).unwrap();
+        let state: Value = serde_json::from_str(&state).unwrap();
+        state["certificates"][serial]["agreement"].clone()
+    };
+    let accepted = kept(&cert.serial);
+    assert_eq!(accepted["version"], enroll::AGREEMENT_VERSION);
+    assert_eq!(accepted["sha256"], agreement());
+    assert!(accepted["at"].as_i64().unwrap() > 0);
+
+    // It still holds for a renewal, and revoking never needs it
+    let (url, new) = (bare().await, new_key());
+    let mut renewal = participant(&url, "mailto:pat@example.com", &new, None);
+    renewal.renews = Some((&cert.serial, &key));
+    let renewed = wallet::enroll(renewal, &mut prompt(&ca)).await.unwrap();
+    assert_eq!(kept(&renewed.serial), accepted);
+}
+
+#[tokio::test]
+async fn the_public_list_does_not_say_whose_a_certificate_is() {
+    let ca = Arc::new(Ca::start().await);
+    let (url, key) = (ca.public_invitation().await, new_key());
+    let asks = participant(&url, "mailto:pat@example.com", &key, None);
+    let cert = wallet::enroll(asks, &mut prompt(&ca)).await.unwrap();
+
+    let list = ca.get("/api/certificates").await;
+    let shown = list[0].as_object().unwrap();
+    let mut fields: Vec<&str> = shown.keys().map(String::as_str).collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "acked",
+            "issued",
+            "level",
+            "method",
+            "not_after",
+            "policy_label",
+            "profile",
+            "revoked",
+            "serial"
+        ]
+    );
+    assert_eq!(shown["serial"], cert.serial.as_str());
+    assert!(!list.to_string().contains("pat@example.com"));
+    // Nor can the certificate be fetched by its serial
+    let path = format!("{}/api/certificates/{}/chain.pem", ca.origin, cert.serial);
+    let got = ca.http.get(path).send().await.unwrap().text().await;
+    assert!(!got.unwrap().contains("BEGIN CERTIFICATE"));
+}
+
 #[tokio::test]
 async fn web_enrollment_issues_after_the_fingerprint_is_confirmed() {
     let ca = Arc::new(Ca::start().await);
     let (_, created) = ca
-        .post("/api/enrollments", json!({ "email": "Pat@Example.com" }))
+        .post(
+            "/api/enrollments",
+            json!({ "email": "Pat@Example.com", "agreement": agreement() }),
+        )
         .await;
     let id = created["id"].as_str().unwrap().to_string();
 
@@ -454,7 +561,10 @@ async fn web_enrollment_issues_after_the_fingerprint_is_confirmed() {
 async fn an_enrollment_invitation_only_works_for_its_verified_email() {
     let ca = Arc::new(Ca::start().await);
     let id = ca
-        .post("/api/enrollments", json!({ "email": "pat@example.com" }))
+        .post(
+            "/api/enrollments",
+            json!({ "email": "pat@example.com", "agreement": agreement() }),
+        )
         .await
         .1["id"]
         .as_str()
@@ -918,7 +1028,10 @@ async fn with_resend_the_code_is_emailed_and_the_outbox_is_off() {
     assert_eq!(ca.get("/api/ca").await["email"], "resend");
 
     let (status, created) = ca
-        .post("/api/enrollments", json!({ "email": "Ada@Example.com" }))
+        .post(
+            "/api/enrollments",
+            json!({ "email": "Ada@Example.com", "agreement": agreement() }),
+        )
         .await;
     assert_eq!(status, 200, "{created}");
     let id = created["id"].as_str().unwrap().to_string();
@@ -965,7 +1078,10 @@ async fn a_refused_email_is_reported_to_the_applicant() {
     let (url, _sent) = mock_resend(422).await;
     let ca = Ca::start_with(resend(url)).await;
     let (status, body) = ca
-        .post("/api/enrollments", json!({ "email": "ada@example.com" }))
+        .post(
+            "/api/enrollments",
+            json!({ "email": "ada@example.com", "agreement": agreement() }),
+        )
         .await;
     assert_eq!(status, 400);
     assert!(
@@ -981,8 +1097,11 @@ async fn a_refused_email_is_reported_to_the_applicant() {
 async fn without_resend_the_outbox_holds_the_email() {
     let ca = Ca::start().await;
     assert_eq!(ca.get("/api/ca").await["email"], "outbox");
-    ca.post("/api/enrollments", json!({ "email": "ada@example.com" }))
-        .await;
+    ca.post(
+        "/api/enrollments",
+        json!({ "email": "ada@example.com", "agreement": agreement() }),
+    )
+    .await;
     let outbox = ca.get("/api/outbox").await;
     assert_eq!(outbox[0]["to"], "ada@example.com");
     assert!(outbox[0]["body"]

@@ -35,7 +35,8 @@ use crate::{
         PROBLEM_REPORT, REQUEST, RESPONSE, REVOKE, STATUS,
     },
     store::{
-        Approved, CertRecord, Delivery, Email, Enrollment, Exchange, Revocation, State, Store,
+        Acceptance, Approved, CertRecord, Delivery, Email, Enrollment, Exchange, Revocation, State,
+        Store,
     },
     x509,
 };
@@ -59,6 +60,10 @@ pub const SHORT_CODES: usize = 3;
 pub const MAILBOX_DELIVERIES: usize = 10;
 pub const MAX_CODE_ATTEMPTS: u32 = 5;
 const DAY: i64 = 24 * 60 * 60;
+/// The subscriber agreement for an email or a DID. Changing it needs a new
+/// version, here and in its text.
+pub const AGREEMENT: &[u8] = include_bytes!("subscriber-agreement.txt");
+pub const AGREEMENT_VERSION: &str = "2026-12";
 /// Renewal without new proofing is allowed up to this long after the
 /// identity was last proofed.
 pub const PROOFING_VALID: i64 = 2 * 365 * 24 * 60 * 60;
@@ -187,13 +192,15 @@ impl Service {
     // ---- Web enrollment ----
 
     /// Starts a web enrollment for `email` and mails it a code.
-    pub async fn create_enrollment(&self, email: &str) -> Result<String> {
+    pub async fn create_enrollment(&self, email: &str, agreement: &str) -> Result<String> {
+        let accepted = accept(agreement)?;
         let email = email.trim().to_lowercase();
         if !valid_email(&email) {
             bail!("enter a valid email address");
         }
         let id = uuid::Uuid::new_v4().to_string();
-        let enrollment = Enrollment::new(id.clone(), email);
+        let mut enrollment = Enrollment::new(id.clone(), email);
+        enrollment.agreement = Some(accepted);
         self.store
             .write(|s| s.enrollments.insert(id.clone(), enrollment))?;
         self.send_web_code(&id).await?;
@@ -313,8 +320,13 @@ impl Service {
         })?
     }
 
-    /// A public invitation, for any wallet.
-    pub async fn invite_public(self: &Arc<Self>) -> Result<InvitationView> {
+    /// A public invitation, for any wallet. A person's certificate also needs
+    /// `agreement`, the digest of the subscriber agreement they accepted.
+    pub async fn invite_public(
+        self: &Arc<Self>,
+        agreement: Option<&str>,
+    ) -> Result<InvitationView> {
+        let accepted = agreement.map(accept).transpose()?;
         let pending = self
             .agent
             .invite(
@@ -328,6 +340,15 @@ impl Service {
             id: pending.invitation.id.clone(),
             expires: pending.expires,
         };
+        if let Some(accepted) = accepted {
+            let now = now_secs();
+            self.store.write(|s| {
+                // As long as an exchange can last after its invitation
+                s.acceptances
+                    .retain(|_, a| a.at > now - INVITATION_TTL - protocol::LONGEST as i64);
+                s.acceptances.insert(view.id.clone(), accepted);
+            })?;
+        }
         self.spawn(pending);
         Ok(view)
     }
@@ -504,6 +525,8 @@ struct Request {
     renews: Option<CertRecord>,
     /// The offer it asks for, and what the checks for it found.
     offer: Option<Checked>,
+    /// For a person without an offer.
+    agreement: Option<Acceptance>,
 }
 
 struct Checked {
@@ -803,6 +826,7 @@ impl Conn {
                 preview: approval.preview,
                 approval: approval.message,
             }),
+            agreement: req.agreement,
         };
         let issue = self
             .message(
@@ -1155,6 +1179,27 @@ impl Conn {
         if self.svc.store.read(|s| key_used(s, &key_did)) {
             return refuse(problem::KEY_REUSED, KEY_USED);
         }
+        // A person accepted the agreement on the website, or for the
+        // certificate they renew if it hasn't changed since. The policy has
+        // no agreement for services.
+        let agreement = match binding {
+            Binding::Enrollment(id) => self.svc.enrollment(id).and_then(|e| e.agreement),
+            Binding::Public => self
+                .svc
+                .store
+                .read(|s| s.acceptances.get(&self.invitation_id).cloned()),
+        };
+        let earlier = renews.as_ref().and_then(|old| old.agreement.clone());
+        let agreement = agreement.or(earlier.filter(is_current));
+        if profile == Profile::Participant && agreement.is_none() {
+            return refuse(
+                problem::PROOFING_FAILED,
+                format!(
+                    "accept the subscriber agreement at {}/wallet and use the invitation it shows then",
+                    self.svc.origin
+                ),
+            );
+        }
         Ok(Request {
             thid,
             profile,
@@ -1164,6 +1209,7 @@ impl Conn {
             method,
             renews,
             offer: None,
+            agreement,
         })
     }
 
@@ -1254,6 +1300,7 @@ impl Conn {
                 offer: offer.clone(),
                 evidence,
             }),
+            agreement: None,
         })
     }
 
@@ -1611,6 +1658,23 @@ fn other_method(identifier: &str) -> bool {
         .strip_prefix("did:")
         .and_then(|d| d.split_once(':'));
     method.is_some_and(|(method, _)| !method.is_empty() && method != "key" && method != "web")
+}
+
+/// The acceptance, now, of the agreement with this digest.
+fn accept(sha256: &str) -> Result<Acceptance> {
+    let accepted = Acceptance {
+        version: AGREEMENT_VERSION.into(),
+        sha256: sha256.into(),
+        at: now_secs(),
+    };
+    if !is_current(&accepted) {
+        bail!("read and accept the current subscriber agreement first");
+    }
+    Ok(accepted)
+}
+
+fn is_current(accepted: &Acceptance) -> bool {
+    accepted.version == AGREEMENT_VERSION && accepted.sha256 == offer::digest(AGREEMENT)
 }
 
 fn six_digits() -> String {

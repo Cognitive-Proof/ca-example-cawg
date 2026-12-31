@@ -25,6 +25,9 @@ export type Certificate = {
   subject?: string | null;
 };
 
+/** A certificate on the public list, which doesn't say whose it is. */
+export type ListedCertificate = Pick<Certificate, "serial" | "profile" | "method" | "policy_label" | "level" | "issued" | "not_after" | "acked" | "revoked">;
+
 export type IdDocument = {
   type: string;
   jurisdiction: string;
@@ -87,6 +90,8 @@ export type CaInfo = {
   policies: { oid: string; method: string; label: string }[];
   issued: number;
   revoked: number;
+  /** The subscriber agreement for an email or a DID. */
+  agreement: { version: string; url: string; sha256: string };
   /** The offers for a verified person, if this CA has them on. */
   offers: Offer[];
   /** `resend`: real email, no public outbox. `outbox`: nothing is sent; codes are at /outbox. */
@@ -108,7 +113,8 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
 
 export const api = {
   ca: () => call<CaInfo>("GET", "/api/ca"),
-  createEnrollment: (email: string) => call<{ id: string }>("POST", "/api/enrollments", { email }),
+  /** `agreement` is the digest of the subscriber agreement they accepted. */
+  createEnrollment: (email: string, agreement: string) => call<{ id: string }>("POST", "/api/enrollments", { email, agreement }),
   enrollment: (id: string) => call<Enrollment>("GET", `/api/enrollments/${id}`),
   verifyCode: (id: string, code: string) => call("POST", `/api/enrollments/${id}/code`, { code }),
   resendCode: (id: string) => call("POST", `/api/enrollments/${id}/code/resend`, {}),
@@ -121,8 +127,9 @@ export const api = {
   checkPresence: (id: string, check: { method: string; face_consent: boolean; values_confirmed: boolean; matches: boolean }) =>
     call("POST", `/api/enrollments/${id}/presence`, check),
   abandon: (id: string) => call("POST", `/api/enrollments/${id}/abandon`, {}),
-  publicInvitation: () => call<Invitation>("POST", "/api/invitations", {}),
-  certificates: () => call<Certificate[]>("GET", "/api/certificates"),
+  /** Only a person's new certificate needs `agreement`. */
+  publicInvitation: (agreement?: string) => call<Invitation>("POST", "/api/invitations", { agreement }),
+  certificates: () => call<ListedCertificate[]>("GET", "/api/certificates"),
   outbox: () => call<Email[]>("GET", "/api/outbox"),
 };
 

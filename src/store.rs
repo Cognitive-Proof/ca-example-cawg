@@ -40,6 +40,10 @@ pub struct State {
     /// The codes mailed to wallets' addresses in the last hour.
     #[serde(default)]
     pub deliveries: Vec<Delivery>,
+    /// Who accepted the subscriber agreement for a public invitation, by the
+    /// invitation's id.
+    #[serde(default)]
+    pub acceptances: BTreeMap<String, Acceptance>,
 }
 
 /// A connection whose exchange had its effect: a certificate was issued or
@@ -75,6 +79,16 @@ pub struct Delivery {
     pub at: i64,
 }
 
+/// The subscriber agreement, accepted on the website for an email or a DID. An
+/// offer has its own, which the wallet's `approval` accepts.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Acceptance {
+    pub version: String,
+    /// Of the text, in base64url.
+    pub sha256: String,
+    pub at: i64,
+}
+
 /// A web enrollment (proofing method `enrollment`).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Enrollment {
@@ -84,6 +98,9 @@ pub struct Enrollment {
     /// The checks for a verified person's certificate.
     #[serde(default)]
     pub person: Option<PersonCheck>,
+    /// None for a verified person.
+    #[serde(default)]
+    pub agreement: Option<Acceptance>,
     pub created: i64,
     /// SHA-256 (b64url) of the code mailed to `email`.
     pub code_hash: Option<String>,
@@ -111,6 +128,7 @@ impl Enrollment {
             id,
             email,
             person: None,
+            agreement: None,
             created: now_secs(),
             code_hash: None,
             code_expires: 0,
@@ -172,6 +190,9 @@ pub struct CertRecord {
     /// With an offer only.
     #[serde(default)]
     pub approved: Option<Approved>,
+    /// For an email or a DID. A renewal keeps it.
+    #[serde(default)]
+    pub agreement: Option<Acceptance>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
