@@ -22,7 +22,7 @@ use crate::{
     enroll::{self, InvitationView, Service},
     mail::Resend,
     offer::{self, Offer},
-    person::{self, NameInput, PresenceInput},
+    person::{self, NameInput, PersonCheck, PresenceInput},
     protocol::PIURI,
     store::{CertRecord, Enrollment, Store},
 };
@@ -84,7 +84,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         config.resend.clone(),
         offers,
         &config.autra,
-    );
+    )?;
     service.resume().await?;
 
     let index = config.web_dist.join("index.html");
@@ -117,6 +117,7 @@ pub async fn build(config: &Config) -> Result<(Router, Arc<Service>)> {
         .route("/api/enrollments/{id}/chain.pem", get(chain_pem))
         .route("/api/enrollments/{id}/confirm", post(confirm))
         .route("/api/enrollments/{id}/revoke", post(revoke_enrollment))
+        .route("/api/revoke", post(revoke_with_code))
         .route("/api/invitations", post(public_invitation))
         .route("/api/certificates", get(certificates))
         .route("/api/outbox", get(outbox))
@@ -301,20 +302,20 @@ const COOKIE: &str = "person-session";
 fn allowed(svc: &Service, id: &str, headers: &HeaderMap) -> Result<Enrollment, ApiError> {
     let missing = || ApiError::not_found("no such enrollment");
     let e = svc.enrollment(id).ok_or_else(missing)?;
-    let Some(person) = &e.person else {
-        return Ok(e);
-    };
+    match &e.person {
+        Some(person) if session_token(person, headers).is_none() => Err(missing()),
+        _ => Ok(e),
+    }
+}
+
+/// The token of the browser session that started these checks, if it is this one.
+fn session_token<'a>(person: &PersonCheck, headers: &'a HeaderMap) -> Option<&'a str> {
     let sent = headers.get_all(header::COOKIE).iter();
-    let ours = sent
-        .filter_map(|v| v.to_str().ok())
+    sent.filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|c| c.trim().split_once('='))
-        .any(|(name, token)| name == COOKIE && offer::digest(token.as_bytes()) == person.session);
-    if ours {
-        Ok(e)
-    } else {
-        Err(missing())
-    }
+        .find(|(name, token)| *name == COOKIE && offer::digest(token.as_bytes()) == person.session)
+        .map(|(_, token)| token)
 }
 
 #[derive(Deserialize)]
@@ -436,8 +437,16 @@ async fn get_enrollment(
         .filter(|_| step != "name")
         .and_then(|d| person::names(d, professional, card).ok())
         .map(|n| n.full());
+    // To keep: this page is gone with the browser session
+    let code = e
+        .person
+        .as_ref()
+        .filter(|p| p.revocation.is_some() && cert.as_ref().is_some_and(|c| c.revoked.is_none()))
+        .and_then(|p| session_token(p, &headers))
+        .map(person::revocation_code);
     Ok(Json(json!({
         "id": e.id,
+        "revocation_code": code,
         "person": e.person.as_ref().map(|p| json!({
             "document": document,
             "name": name,
@@ -527,7 +536,7 @@ async fn confirm(
 
 /// The enrollment's id is the capability to revoke its certificate from
 /// the website (for a wallet that lost its key). For a person it also takes
-/// the browser session.
+/// the browser session, or later [`revoke_with_code`].
 async fn revoke_enrollment(
     State(svc): State<AppState>,
     Path(id): Path<String>,
@@ -538,6 +547,20 @@ async fn revoke_enrollment(
         .ok_or_else(|| ApiError::not_found("no certificate for this enrollment"))?;
     svc.revoke(&serial, "keyCompromise")?;
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct RevocationCode {
+    code: String,
+}
+
+/// For a person who closed the browser: the code says which certificate.
+async fn revoke_with_code(
+    State(svc): State<AppState>,
+    Json(body): Json<RevocationCode>,
+) -> Result<Json<Value>, ApiError> {
+    let (serial, revoked) = svc.revoke_with_code(&body.code)?;
+    Ok(Json(json!({ "serial": serial, "already": !revoked })))
 }
 
 #[derive(Deserialize)]

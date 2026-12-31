@@ -60,6 +60,8 @@ pub const SHORT_CODES: usize = 3;
 pub const MAILBOX_DELIVERIES: usize = 10;
 pub const MAX_CODE_ATTEMPTS: u32 = 5;
 const DAY: i64 = 24 * 60 * 60;
+/// How often the checks of people who left are looked for.
+const EXPIRE_CHECKS_EVERY: Duration = Duration::from_secs(60);
 /// The subscriber agreement for an email or a DID. Changing it needs a new
 /// version, here and in its text.
 pub const AGREEMENT: &[u8] = include_bytes!("subscriber-agreement.txt");
@@ -80,6 +82,7 @@ pub struct Service {
     /// The did:web that signs AUTRA's membership cards.
     pub autra: String,
     pub(crate) http: reqwest::Client,
+    pub(crate) documents: web::Documents,
 }
 
 /// An invitation for the website to show.
@@ -130,9 +133,10 @@ impl Service {
         resend: Option<Resend>,
         offers: Vec<Offer>,
         autra: &str,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>> {
         let http = web::client();
-        Arc::new(Self {
+        let documents = web::Documents::for_ca(origin)?;
+        Ok(Arc::new(Self {
             agent,
             ca,
             store,
@@ -141,7 +145,8 @@ impl Service {
             offers,
             autra: autra.into(),
             http,
-        })
+            documents,
+        }))
     }
 
     /// Sends an email through Resend, or only keeps it in the outbox when
@@ -382,7 +387,7 @@ impl Service {
     /// `did-web`: the service's did:web document, fetched from its origin,
     /// lists `key` as an assertion method.
     async fn check_did_web(&self, did: &str, key: &PublicKey) -> Result<()> {
-        let doc = web::document(&self.http, did).await?;
+        let doc = self.documents.get(did).await?;
         if !web::assertion_keys(&doc).iter().any(|(_, k)| k == key) {
             bail!("{did}'s assertionMethod doesn't list this key");
         }
@@ -397,7 +402,7 @@ impl Service {
             }
             return Ok(());
         }
-        let document = match web::document(&self.http, did).await {
+        let document = match self.documents.get(did).await {
             Ok(document) => document,
             Err(e) => return refuse(problem::DID_UNAVAILABLE, format!("{e:#}")),
         };
@@ -427,6 +432,16 @@ impl Service {
     /// enrollment in the middle of one needs a new invitation. Call it once,
     /// before serving.
     pub async fn resume(self: &Arc<Self>) -> Result<()> {
+        self.expire_checks()?;
+        let svc = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(EXPIRE_CHECKS_EVERY).await;
+                if let Err(e) = svc.expire_checks() {
+                    tracing::error!("could not delete expired checks: {e:#}");
+                }
+            }
+        });
         // Nobody waits for a wallet with a card any more
         let waits = |e: &Enrollment| {
             e.person

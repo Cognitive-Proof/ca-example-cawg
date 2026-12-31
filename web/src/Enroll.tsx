@@ -230,7 +230,8 @@ export function Confirm({ e, onDone, onRefuse }: { e: Enrollment; onDone: () => 
   );
 }
 
-export function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate; onRevoked: () => void }) {
+/** `code` revokes the certificate once this page is gone. */
+export function Issued({ id, cert, code, onRevoked }: { id: string; cert: Certificate; code?: string | null; onRevoked: () => void }) {
   return (
     <div className="card">
       <div className={`big-icon${cert.revoked ? "" : " ok"}`}>{cert.revoked ? "×" : "✓"}</div>
@@ -243,6 +244,16 @@ export function Issued({ id, cert, onRevoked }: { id: string; cert: Certificate;
             : "It was delivered over DIDComm. Your wallet can now sign CAWG identity assertions with it."}
       </p>
       <CertCard cert={cert} />
+      {code && (
+        <>
+          <h3>Save your revocation code</h3>
+          <p>
+            This page is gone when you close the browser. If you lose your key after that, only this code can revoke the certificate, at{" "}
+            <a href="/revoke">{location.host}/revoke</a>. We can't send it to you again. Anyone who has it can revoke the certificate, but do nothing else.
+          </p>
+          <div className="fingerprint">{code}</div>
+        </>
+      )}
       <details className="pem">
         <summary>Certificate chain (PEM)</summary>
         <pre className="agreement">{cert.chain_pem}</pre>

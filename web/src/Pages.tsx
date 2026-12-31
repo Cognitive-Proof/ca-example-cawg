@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { api, dateTime, date, useOutbox, type CaInfo, type Invitation } from "./api";
 import { Agree } from "./Agreement";
 import { FlowShell, InvitationBox, usePoll } from "./Flow";
@@ -9,10 +9,23 @@ export function WalletPage() {
   const [invitation, setInvitation] = useState<Invitation | null>(null);
   const [ca, setCa] = useState<CaInfo | null>(null);
   const [accepted, setAccepted] = useState(false);
-  const create = (agreement = accepted ? ca?.agreement.sha256 : undefined) => api.publicInvitation(agreement).then(setInvitation);
+  const [error, setError] = useState<string | null>(null);
+  const [caError, setCaError] = useState<string | null>(null);
+  const latest = useRef(0);
+  // The invitation shown always goes with the box: the last one goes away at
+  // once, and only the answer to the latest request counts
+  const create = (agreement?: string) => {
+    const asked = ++latest.current;
+    setInvitation(null);
+    setError(null);
+    api.publicInvitation(agreement).then(
+      (i) => asked === latest.current && setInvitation(i),
+      (err) => asked === latest.current && setError(String(err.message)),
+    );
+  };
   useEffect(() => {
     create();
-    api.ca().then(setCa);
+    api.ca().then(setCa, (err) => setCaError(String(err.message)));
   }, []);
   return (
     <FlowShell eyebrow="CAWG Certificate Enrollment 1.0" title="Enroll from your wallet">
@@ -33,9 +46,10 @@ export function WalletPage() {
               }}
             />
             <p className="small muted" style={{ margin: "12px 0 18px" }}>Accept it to get a certificate for a person. A service's agent or a revocation doesn't need it.</p>
-            {invitation && <InvitationBox invitation={invitation} />}
+            {(error ?? caError) && <div className="notice error">{error ?? caError}</div>}
+            {invitation && <InvitationBox key={invitation.id} invitation={invitation} />}
             <div className="actions">
-              <button className="secondary" onClick={() => create()}>
+              <button className="secondary" onClick={() => create(accepted ? ca?.agreement.sha256 : undefined)}>
                 New invitation
               </button>
             </div>
@@ -161,6 +175,58 @@ export function CertificatesPage() {
           </div>
         </div>
         <CaCard ca={ca} />
+      </div>
+    </FlowShell>
+  );
+}
+
+/** /revoke: for a verified person who lost the key and closed the browser. */
+export function RevokePage() {
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<{ serial: string; already: boolean } | null>(null);
+  const submit = async (ev: FormEvent) => {
+    ev.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      setDone(await api.revokeWithCode(code));
+    } catch (err) {
+      setError(String((err as Error).message));
+    }
+    setBusy(false);
+  };
+  return (
+    <FlowShell eyebrow="Lost your key?" title="Revoke your certificate">
+      <div className="layout single">
+        <div className="card">
+          {done ? (
+            <>
+              <h2>{done.already ? "This certificate was already revoked" : "Your certificate is revoked"}</h2>
+              <p className="lead">It's in our revocation list. Its serial number is:</p>
+              <p className="mono">{done.serial}</p>
+            </>
+          ) : (
+            <>
+              <h2>Enter your revocation code</h2>
+              <p className="lead">
+                We showed it with a certificate from an ID, professional name or AUTRA card. Revoking can't be undone: you'd need a new certificate.
+              </p>
+              {error && <div className="notice error">{error}</div>}
+              <form onSubmit={submit}>
+                <label htmlFor="revocation-code">Revocation code</label>
+                <input id="revocation-code" type="text" className="mono" required autoComplete="off" spellCheck={false} placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXX" value={code} onChange={(ev) => setCode(ev.target.value)} />
+                <div className="actions">
+                  <button disabled={busy}>Revoke the certificate</button>
+                </div>
+              </form>
+              <p className="help">
+                A certificate for your email? Revoke it from the page where you enrolled. If you still have the key, your wallet can revoke any certificate.
+              </p>
+            </>
+          )}
+        </div>
       </div>
     </FlowShell>
   );

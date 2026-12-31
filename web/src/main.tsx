@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client";
 const path = location.pathname.replace(/\/+$/, "") || "/";
 const enrollId = path.match(/^\/enroll\/([\w-]+)$/)?.[1];
 const personId = path.match(/^\/person\/([0-9a-f-]{36})$/)?.[1];
-const FLOW = ["/did", "/person", "/person/professional-name", "/person/autra", "/person/practices", "/enroll", "/wallet", "/certificates", "/outbox", "/oob"];
+const FLOW = ["/did", "/person", "/person/professional-name", "/person/autra", "/person/practices", "/enroll", "/wallet", "/certificates", "/revoke", "/outbox", "/oob"];
 
 async function page(): Promise<ReactNode> {
   if (!enrollId && !personId && !FLOW.includes(path)) {
@@ -39,6 +39,8 @@ async function page(): Promise<ReactNode> {
       return <pages.WalletPage />;
     case "/certificates":
       return <pages.CertificatesPage />;
+    case "/revoke":
+      return <pages.RevokePage />;
     case "/outbox":
       return <pages.OutboxPage />;
     default:

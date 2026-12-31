@@ -159,6 +159,9 @@ export function PersonPage({ id }: { id: string }) {
         <div className="layout single">
           <div className="card">
             <p>This only opens in the browser that started it, while that browser stays open.</p>
+            <p>
+              Lost your key? <a href="/revoke">Revoke the certificate with its code</a>.
+            </p>
             <a className="button" href="/person">
               Start again
             </a>
@@ -201,7 +204,7 @@ export function PersonPage({ id }: { id: string }) {
               <Stop id={e.id} onDone={refresh} />
             </div>
           )}
-          {e.step === "issued" && e.certificate && <Issued id={e.id} cert={{ ...e.certificate, subject }} onRevoked={refresh} />}
+          {e.step === "issued" && e.certificate && <Issued id={e.id} cert={{ ...e.certificate, subject }} code={e.revocation_code} onRevoked={refresh} />}
           {e.step === "failed" && (
             <div className="card">
               <div className="big-icon">×</div>
@@ -257,7 +260,11 @@ function ShowCard({ e, onDone }: { e: Enrollment; onDone: () => Promise<void> })
   const [invitation, setInvitation] = useState<Invitation | null>(null);
   const [error, setError] = useState<string | null>(null);
   // After a refusal the page waits, so that its reason can be read
-  const [asking, setAsking] = useState(!e.error);
+  const request = e.person?.card_request;
+  // A new invitation cancels a request that the wallet is already showing, so
+  // after a reload that's for the person to choose
+  const [automatic] = useState(!e.error && request !== "asked");
+  const [asking, setAsking] = useState(automatic);
   const started = useRef(false);
   const create = () => {
     setAsking(true);
@@ -270,16 +277,15 @@ function ShowCard({ e, onDone }: { e: Enrollment; onDone: () => Promise<void> })
   useEffect(() => {
     if (started.current) return;
     started.current = true;
-    if (!e.error) create();
+    if (automatic) create();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  const request = e.person?.card_request;
   return (
     <div className="card">
       <h2>Show your AUTRA membership card</h2>
       <p className="lead">Your wallet asks before it shows the card. We take your professional name from it, and never ask you to type one.</p>
       <SimulatedMember />
-      {(error ?? e.error) && !request && <div className="notice error">{error ?? e.error}</div>}
+      {(error || (e.error && !request)) && <div className="notice error">{error ?? e.error}</div>}
       {request === "waiting" && invitation && <InvitationBox invitation={invitation} />}
       {request === "asked" && (
         <p>
@@ -291,7 +297,7 @@ function ShowCard({ e, onDone }: { e: Enrollment; onDone: () => Promise<void> })
       </p>
       {!asking && (!request || !invitation) && (
         <div className="actions">
-          <button onClick={create}>{e.error || error ? "Try again" : "Show the card"}</button>
+          <button onClick={create}>{request === "asked" ? "Start over with a new invitation" : e.error || error ? "Try again" : "Show the card"}</button>
         </div>
       )}
       <Stop id={e.id} onDone={() => location.reload()} />
